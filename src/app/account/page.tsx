@@ -5,6 +5,9 @@ import { formatMoney } from "@/lib/money.ts";
 import { ORDER_LABEL } from "@/lib/format.ts";
 import Countdown from "@/components/Countdown.tsx";
 import { verificationFor } from "@/lib/verify.ts";
+import { notificationsFor } from "@/lib/notify.ts";
+import { dateTime } from "@/lib/format.ts";
+import { MAX_STRIKES } from "@/lib/rules.ts";
 
 export const dynamic = "force-dynamic";
 
@@ -20,6 +23,8 @@ export default async function Account() {
   const bids = auctionsBidOnBy(d, me.id).filter((a) => a.status === "active");
   const selling = auctionsSoldBy(d, me.id);
   const v = verificationFor(d, me.id);
+  const messages = notificationsFor(d, me.id, 8);
+  const strikes = me.strikes ?? 0;
 
   return (
     <>
@@ -41,6 +46,27 @@ export default async function Account() {
           </span>
           <Link className="btn primary" href="/account/verify">{v.idStatus === "pending" ? "See status" : "Verify now"}</Link>
         </div>
+      )}
+
+      {strikes > 0 && (
+        <div className={`msg ${strikes >= MAX_STRIKES ? "err" : "note"}`} style={{ marginTop: 14 }}>
+          You have {strikes} strike{strikes === 1 ? "" : "s"} for an unpaid win or an item that wasn&apos;t sent.{" "}
+          {strikes >= MAX_STRIKES ? "Your account can't bid or sell. Contact Bidwell." : `At ${MAX_STRIKES} your account can't bid or sell.`}{" "}
+          <a href="/how-it-works#winning">How strikes work</a>
+        </div>
+      )}
+
+      {messages.length > 0 && (
+        <details className="card pad" style={{ marginTop: 14 }}>
+          <summary><strong>Messages</strong> <span className="small muted">The texts we sent you about your orders</span></summary>
+          <table className="list" style={{ marginTop: 8 }}>
+            <tbody>
+              {messages.map((m) => (
+                <tr key={m.id}><td className="small muted" style={{ whiteSpace: "nowrap" }}>{dateTime(m.created_at)}</td><td className="small">{m.body}</td></tr>
+              ))}
+            </tbody>
+          </table>
+        </details>
       )}
 
       <h2>Items you won</h2>

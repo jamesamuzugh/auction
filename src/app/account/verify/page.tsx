@@ -3,6 +3,7 @@ import { getDb } from "@/lib/db.ts";
 import { requireUser } from "@/lib/server.ts";
 import { verificationFor } from "@/lib/verify.ts";
 import { ConfirmCodeForm, IdForm, SendCodeForm } from "@/components/VerifyForms.tsx";
+import { SendEmailLinkForm } from "@/components/CodeForms.tsx";
 
 export const dynamic = "force-dynamic";
 
@@ -13,6 +14,7 @@ export default async function Verify({ searchParams }: { searchParams: Promise<{
   const next = safe((await searchParams).next);
   const d = getDb();
   const v = verificationFor(d, me.id);
+  const linkSent = !!d.prepare(`SELECT 1 FROM email_tokens WHERE user_id = ? AND used_at IS NULL AND expires_at > ?`).get(me.id, Date.now());
   const pending = d
     .prepare(`SELECT phone FROM phone_codes WHERE user_id = ? AND expires_at > ?`)
     .get(me.id, Date.now()) as { phone: string } | undefined;
@@ -30,7 +32,7 @@ export default async function Verify({ searchParams }: { searchParams: Promise<{
         <Link href="/account" className="small muted">← My account</Link>
         <h1 style={{ marginBottom: 6 }}>Verify your account</h1>
         <p className="muted" style={{ margin: 0 }}>
-          Everyone who buys or sells on Bidwell confirms their phone number and has their ID checked once. It keeps out fake bids and
+          Everyone who buys or sells on Bidwell confirms their email address and phone number and has their ID checked once. It keeps out fake bids and
           fake sellers, and means a delivery partner always knows who they&apos;re handing a parcel to.{" "}
           <Link href="/how-it-works#verify">Why we verify</Link>
         </p>
@@ -44,7 +46,21 @@ export default async function Verify({ searchParams }: { searchParams: Promise<{
       )}
 
       <div className="card pad stack">
-        {step(1, "Phone number", v.phoneVerified, pending ? "Code sent" : "To do")}
+        {step(1, "Email address", v.emailVerified, linkSent ? "Link sent" : "To do")}
+        {v.emailVerified ? (
+          <p style={{ margin: 0 }}>Confirmed: <strong>{v.email}</strong></p>
+        ) : (
+          <>
+            <p style={{ margin: 0 }}>
+              {linkSent ? <>We sent a link to <strong>{v.email}</strong>. Open it to confirm.</> : <>We&apos;ll email a link to <strong>{v.email}</strong>.</>}
+            </p>
+            <SendEmailLinkForm again={linkSent} />
+          </>
+        )}
+      </div>
+
+      <div className="card pad stack">
+        {step(2, "Phone number", v.phoneVerified, pending ? "Code sent" : "To do")}
         {v.phoneVerified ? (
           <p style={{ margin: 0 }}>Confirmed: <strong>{v.phone}</strong></p>
         ) : (
@@ -56,7 +72,7 @@ export default async function Verify({ searchParams }: { searchParams: Promise<{
       </div>
 
       <div className="card pad stack">
-        {step(2, "ID check", v.idStatus === "verified", v.idStatus === "pending" ? "Being checked" : v.idStatus === "rejected" ? "Rejected" : "To do")}
+        {step(3, "ID check", v.idStatus === "verified", v.idStatus === "pending" ? "Being checked" : v.idStatus === "rejected" ? "Rejected" : "To do")}
         {v.idStatus === "verified" && <p style={{ margin: 0 }}>Your ID has been checked by Bidwell.</p>}
         {v.idStatus === "pending" && (
           <p style={{ margin: 0 }}>Thanks. Bidwell is checking your ID, usually within one working day. You&apos;ll be able to bid and sell as soon as it&apos;s approved.</p>

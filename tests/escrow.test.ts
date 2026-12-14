@@ -13,8 +13,11 @@ import {
   getOrder,
   addDeliveryPartner,
   confirmDeliveryByPartner,
-  markShipped,
+  assignCourier,
+  confirmPickup,
   recordFailedAttempt,
+  reviewFailedAttempts,
+  reviewSignatureDelivery,
   confirmReturnToSeller,
   orderEvents,
   placeBid,
@@ -40,6 +43,7 @@ import { demo } from "../src/lib/payments/demo.ts";
 import { setDeliveryRate } from "../src/lib/delivery.ts";
 import { BANDS, SIZES } from "../src/lib/places.ts";
 import type { PaymentProvider } from "../src/lib/payments/types.ts";
+import { releaseTimeFor } from "../src/lib/rules.ts";
 
 const HOUR = 3_600_000;
 
@@ -47,7 +51,7 @@ const HOUR = 3_600_000;
 function flatDelivery(db: import("../src/lib/db.ts").DatabaseSync, cents: number) {
   for (const s of SIZES) for (const b of BANDS) setDeliveryRate(db, s.value, b.value, cents);
 }
-process.env.PLATFORM_FEE_PERCENT = "5";
+process.env.PLATFORM_FEE_PERCENT = "10";
 const addr = { name: "B", phone: "0240000000", line1: "1 St", city: "Accra", region: "GA", country: "Ghana" };
 const momo = { method: "mobile_money" as const, bankCode: "MTN", bankName: "MTN Mobile Money", accountNumber: "0241234567", accountName: "Seller Name" };
 
@@ -75,35 +79,38 @@ function paidOrder() {
   applyPaymentResult(db, p.reference, { status: "success", amountCents: 13_000, currency: "GHS" }, "demo", t0 + HOUR);
   /** Seller hands over to the partner, partner delivers with the winner's code. */
   const shipAndDeliver = (t = Date.now()) => {
-    markShipped(db, orderId, seller.id, rider.id, "", t);
-    confirmDeliveryByPartner(db, orderId, rider.id, { method: "code", code: getOrder(db, orderId)!.delivery_code!, recipientName: "Buyer" }, t);
+    assignCourier(db, orderId, rider.id, "", t);
+    confirmPickup(db, orderId, rider.id, "pickup.jpg", t);
+    confirmDeliveryByPartner(db, orderId, rider.id, { method: "code", code: getOrder(db, orderId)!.delivery_code!, recipientName: "Buyer", photoPath: "hand.jpg" }, t);
   };
   return { db, seller, buyer, admin, rider, orderId, ref: p.reference, shipAndDeliver };
 }
 
-test("payment is held in escrow, then released 6 hours after delivery with the fee taken off", async () => {
+test("payment is held in escrow, then released after the daytime check period with the fee taken off", async () => {
   const { db, seller, orderId, shipAndDeliver } = paidOrder();
   assert.equal(getOrder(db, orderId)!.escrow_status, "held");
   const t = Date.now();
   shipAndDeliver(t);
-  assert.equal(getOrder(db, orderId)!.release_at, t + 6 * HOUR);
+  const releaseAt = releaseTimeFor(t, "Other");
+  assert.equal(getOrder(db, orderId)!.release_at, releaseAt);
+  assert.ok(releaseAt >= t + 6 * HOUR);
 
-  assert.deepEqual(runEscrowTimers(db, t + 6 * HOUR - 1), { released: 0 });
+  assert.equal(runEscrowTimers(db, releaseAt - 1).released, 0);
   assert.equal(getPayoutForOrder(db, orderId), undefined);
-  assert.deepEqual(runEscrowTimers(db, t + 6 * HOUR), { released: 1 });
+  assert.equal(runEscrowTimers(db, releaseAt).released, 1);
   const o = getOrder(db, orderId)!;
   assert.equal(o.status, "completed");
   assert.equal(o.escrow_status, "released");
   const p = getPayoutForOrder(db, orderId)!;
-  // 100.00 bid + 30.00 delivery = 130.00 paid; 5% of that is 6.50; seller gets 130 - 6.50 - 30 = 93.50
+  // 100.00 bid + 30.00 delivery = 130.00 paid; the fee is 10% of the 100.00 bid = 10.00; seller gets 130 - 10 - 30 = 90.00
   assert.equal(p.gross_cents, 13_000);
-  assert.equal(p.fee_cents, 650);
+  assert.equal(p.fee_cents, 1_000);
   assert.equal(p.delivery_fee_cents, 3_000);
-  assert.equal(p.amount_cents, 9_350);
+  assert.equal(p.amount_cents, 9_000);
   assert.equal(p.status, "waiting_details", "seller has no payout account yet");
 
   // Running the timer again doesn't pay twice.
-  runEscrowTimers(db, t + 7 * HOUR);
+  runEscrowTimers(db, releaseAt + HOUR);
   assert.equal((db.prepare(`SELECT COUNT(*) AS n FROM payouts`).get() as { n: number }).n, 1);
 
   savePayoutAccount(db, seller.id, momo);
@@ -115,7 +122,7 @@ test("payment is held in escrow, then released 6 hours after delivery with the f
   assert.match(orderEvents(db, orderId).at(-1)!.note!, /paid out to the seller/);
 });
 
-test("buyer accepting the item pays the seller at once; without it, release waits 6 hours", () => {
+test("buyer accepting the item pays the seller at once", () => {
   const { db, buyer, seller, orderId, shipAndDeliver } = paidOrder();
   assert.throws(() => acceptItem(db, orderId, buyer.id), /once it has been delivered/);
   shipAndDeliver();
@@ -128,28 +135,53 @@ test("buyer accepting the item pays the seller at once; without it, release wait
 
   // Shipped but never delivered: nothing is released, however long it waits.
   const b = paidOrder();
-  markShipped(b.db, b.orderId, b.seller.id, b.rider.id, "");
+  assignCourier(b.db, b.orderId, b.rider.id, "");
+  confirmPickup(b.db, b.orderId, b.rider.id, "pickup.jpg");
   assert.equal(runEscrowTimers(b.db, Date.now() + 60 * 24 * HOUR).released, 0);
 });
 
-test("delivery partner needs the right code or a signature, with limited code attempts", () => {
-  const { db, seller, buyer, rider, orderId } = paidOrder();
-  markShipped(db, orderId, seller.id, rider.id, "");
+test("delivery partner needs the right code, or a signature and photo that Bidwell checks", () => {
+  const { db, buyer, rider, orderId } = paidOrder();
+  assignCourier(db, orderId, rider.id, "");
+  confirmPickup(db, orderId, rider.id, "pickup.jpg");
   const code = getOrder(db, orderId)!.delivery_code!;
   const wrong = code === "000000" ? "111111" : "000000";
-  assert.throws(() => confirmDeliveryByPartner(db, orderId, buyer.id, { method: "code", code, recipientName: "B" }), /isn't assigned/);
-  assert.throws(() => confirmDeliveryByPartner(db, orderId, rider.id, { method: "code", code, recipientName: " " }), /name/);
+  assert.throws(() => confirmDeliveryByPartner(db, orderId, buyer.id, { method: "code", code, recipientName: "B", photoPath: "hand.jpg" }), /isn't assigned/);
+  assert.throws(() => confirmDeliveryByPartner(db, orderId, rider.id, { method: "code", code, recipientName: " ", photoPath: "hand.jpg" }), /name/);
   for (let i = 4; i >= 1; i--)
-    assert.throws(() => confirmDeliveryByPartner(db, orderId, rider.id, { method: "code", code: wrong, recipientName: "B" }), new RegExp(`${i} tr`));
-  assert.throws(() => confirmDeliveryByPartner(db, orderId, rider.id, { method: "code", code: wrong, recipientName: "B" }), /signature instead/);
-  assert.throws(() => confirmDeliveryByPartner(db, orderId, rider.id, { method: "code", code, recipientName: "B" }), /signature instead/);
-  assert.throws(() => confirmDeliveryByPartner(db, orderId, rider.id, { method: "signature", signature: "data:image/png;base64,xx", recipientName: "B" }), /sign/);
+    assert.throws(() => confirmDeliveryByPartner(db, orderId, rider.id, { method: "code", code: wrong, recipientName: "B", photoPath: "hand.jpg" }), new RegExp(`${i} tr`));
+  assert.throws(() => confirmDeliveryByPartner(db, orderId, rider.id, { method: "code", code: wrong, recipientName: "B", photoPath: "hand.jpg" }), /signature and a photo instead/);
+  assert.throws(() => confirmDeliveryByPartner(db, orderId, rider.id, { method: "code", code, recipientName: "B", photoPath: "hand.jpg" }), /signature and a photo instead/);
+  assert.throws(() => confirmDeliveryByPartner(db, orderId, rider.id, { method: "signature", signature: "data:image/png;base64,xx", recipientName: "B", photoPath: "x.jpg" }), /sign/);
   const sig = "data:image/png;base64," + "A".repeat(400);
-  confirmDeliveryByPartner(db, orderId, rider.id, { method: "signature", signature: sig, recipientName: "Kofi" });
-  const o = getOrder(db, orderId)!;
+  assert.throws(() => confirmDeliveryByPartner(db, orderId, rider.id, { method: "signature", signature: sig, recipientName: "Kofi" }), /photo/);
+  confirmDeliveryByPartner(db, orderId, rider.id, { method: "signature", signature: sig, recipientName: "Kofi", photoPath: "x.jpg" });
+  let o = getOrder(db, orderId)!;
   assert.equal(o.status, "delivered");
   assert.equal(o.delivery_method, "signature");
   assert.equal(o.delivery_recipient, "Kofi");
+  // No release clock until Bidwell checks the proof, however long it waits.
+  assert.equal(o.release_at, null);
+  assert.equal(o.delivery_review, "pending");
+  assert.equal(runEscrowTimers(db, Date.now() + 30 * 24 * HOUR).released, 0);
+  // The winner is told straight away.
+  const texts = db.prepare(`SELECT body FROM notifications WHERE user_id = ?`).all(buyer.id) as { body: string }[];
+  assert.ok(texts.some((t) => /SIGNATURE/.test(t.body)));
+  // Rejecting puts it back out for delivery; approving starts the check period.
+  assert.throws(() => reviewSignatureDelivery(db, orderId, false, ""), /why/);
+  reviewSignatureDelivery(db, orderId, false, "Photo shows a different house");
+  assert.equal(getOrder(db, orderId)!.status, "shipped");
+  confirmDeliveryByPartner(db, orderId, rider.id, { method: "signature", signature: sig, recipientName: "Kofi", photoPath: "y.jpg" });
+  reviewSignatureDelivery(db, orderId, true, "");
+  o = getOrder(db, orderId)!;
+  assert.equal(o.delivery_review, "approved");
+  assert.ok(o.release_at && o.release_at > Date.now());
+});
+
+test("a delivery partner can't deliver their own order", () => {
+  const { db, buyer, orderId } = paidOrder();
+  addDeliveryPartner(db, "b@example.com", "Buyer Rides");
+  assert.throws(() => assignCourier(db, orderId, buyer.id, ""), /buying or selling/);
 });
 
 test("a dispute inside the window freezes the money; after the window it's refused", () => {
@@ -162,12 +194,12 @@ test("a dispute inside the window freezes the money; after the window it's refus
   assert.equal(getOrder(db, orderId)!.status, "disputed");
   assert.equal(getOrder(db, orderId)!.escrow_status, "frozen");
   // Frozen money isn't released when the window passes.
-  assert.equal(runEscrowTimers(db, t + 10 * HOUR).released, 0);
+  assert.equal(runEscrowTimers(db, t + 100 * HOUR).released, 0);
 
   const late = paidOrder();
   late.shipAndDeliver(t);
   assert.throws(
-    () => openDispute(late.db, late.orderId, late.buyer.id, "Other", "Changed my mind about it.", t + 6 * HOUR),
+    () => openDispute(late.db, late.orderId, late.buyer.id, "Other", "Changed my mind about it.", releaseTimeFor(t, "Other")),
     /time to report a problem has passed/
   );
 });
@@ -202,13 +234,13 @@ test("admin can release to the seller or let the order carry on", () => {
   const d2 = openDispute(b.db, b.orderId, b.buyer.id, "Item not as described", "Colour is slightly different.");
   resolveDispute(b.db, d2, b.admin.id, "release", "Matches the listing photos.");
   assert.equal(getOrder(b.db, b.orderId)!.status, "completed");
-  assert.equal(getPayoutForOrder(b.db, b.orderId)!.amount_cents, 9_350);
+  assert.equal(getPayoutForOrder(b.db, b.orderId)!.amount_cents, 9_000);
 });
 
 test("failed transfers are recorded and can be retried; webhooks settle processing ones", async () => {
   const { db, seller, orderId, shipAndDeliver } = paidOrder();
   shipAndDeliver();
-  runEscrowTimers(db, Date.now() + 7 * HOUR);
+  runEscrowTimers(db, Date.now() + 100 * HOUR);
   savePayoutAccount(db, seller.id, momo);
   const failing = { ...demo, payouts: { ...demo.payouts!, transfer: async () => ({ status: "failed" as const, message: "Insufficient balance" }) } } as PaymentProvider;
   assert.deepEqual(await processPayouts(db, failing), { sent: 0, failed: 1 });
@@ -229,20 +261,33 @@ test("payout account needs valid details", () => {
   assert.throws(() => savePayoutAccount(db, seller.id, { ...momo, bankCode: "" }), /network/);
 });
 
-test("three proven failed attempts send the item back and refund the rest", async () => {
-  const { db, seller, buyer, rider, orderId, ref } = paidOrder();
-  markShipped(db, orderId, seller.id, rider.id, "");
+test("three proven failed attempts, checked by Bidwell, send the item back and refund the rest", async () => {
+  const { db, buyer, rider, orderId, ref } = paidOrder();
+  assignCourier(db, orderId, rider.id, "");
+  confirmPickup(db, orderId, rider.id, "pickup.jpg");
   const photo = "/proofs/x.jpg";
-  assert.throws(() => recordFailedAttempt(db, orderId, buyer.id, { note: "Nobody home", photoPath: photo }), /isn't assigned/);
+  const here = { lat: 5.6, lng: -0.18, accuracyM: 12 };
+  const t = Date.now();
+  assert.throws(() => recordFailedAttempt(db, orderId, buyer.id, { note: "Nobody home", photoPath: photo, ...here }), /isn't assigned/);
   assert.throws(() => recordFailedAttempt(db, orderId, rider.id, { note: "Nobody home", photoPath: "" }), /photo/);
-  assert.equal(recordFailedAttempt(db, orderId, rider.id, { note: "Nobody home", photoPath: photo, lat: 5.6, lng: -0.18, accuracyM: 12 }), 1);
-  assert.equal(recordFailedAttempt(db, orderId, rider.id, { note: "Phone switched off", photoPath: photo }), 2);
+  assert.throws(() => recordFailedAttempt(db, orderId, rider.id, { note: "Nobody home", photoPath: photo }, t), /location/);
+  assert.throws(() => recordFailedAttempt(db, orderId, rider.id, { note: "Nobody home", photoPath: photo, ...here, accuracyM: 900 }, t), /accurate/);
+  assert.equal(recordFailedAttempt(db, orderId, rider.id, { note: "Nobody home", photoPath: photo, ...here }, t), 1);
+  // Three quick "attempts" in a row aren't allowed.
+  assert.throws(() => recordFailedAttempt(db, orderId, rider.id, { note: "Phone switched off", photoPath: photo, ...here }, t + HOUR), /apart/);
+  assert.equal(recordFailedAttempt(db, orderId, rider.id, { note: "Phone switched off", photoPath: photo, ...here }, t + 5 * HOUR), 2);
   assert.equal(getOrder(db, orderId)!.status, "shipped");
-  assert.equal(recordFailedAttempt(db, orderId, rider.id, { note: "Gate locked again", photoPath: photo }), 3);
+  assert.equal(recordFailedAttempt(db, orderId, rider.id, { note: "Gate locked again", photoPath: photo, ...here }, t + 10 * HOUR), 3);
+  // Bidwell checks before anything goes back; throwing one out means the partner tries again.
+  assert.equal(getOrder(db, orderId)!.status, "shipped");
+  assert.throws(() => recordFailedAttempt(db, orderId, rider.id, { note: "Fourth try", photoPath: photo, ...here }, t + 20 * HOUR), /reviewing/);
+  reviewFailedAttempts(db, orderId, false, "Photo is of a different street");
+  assert.equal(recordFailedAttempt(db, orderId, rider.id, { note: "Nobody home again", photoPath: photo, ...here }, t + 20 * HOUR), 3);
+  reviewFailedAttempts(db, orderId, true, "");
   const o = getOrder(db, orderId)!;
   assert.equal(o.status, "returning");
+  assert.equal(o.return_kind, "failed_delivery");
   assert.match(o.return_code!, /^\d{6}$/);
-  assert.throws(() => recordFailedAttempt(db, orderId, rider.id, { note: "Fourth try", photoPath: photo }), /isn't out for delivery/);
   // The buyer's delivery code no longer works for a return; the seller's return code does.
   assert.throws(
     () => confirmReturnToSeller(db, orderId, rider.id, { method: "code", code: o.delivery_code === o.return_code ? "000000" : o.delivery_code!, recipientName: "Ama" }),
@@ -251,13 +296,13 @@ test("three proven failed attempts send the item back and refund the rest", asyn
   confirmReturnToSeller(db, orderId, rider.id, { method: "code", code: o.return_code!, recipientName: "Ama" });
   assert.equal(getOrder(db, orderId)!.status, "returned");
   runEscrowTimers(db);
-  // 130.00 paid - 6.50 fee - 30.00 delivery - 30.00 return = 63.50 back to the winner
-  assert.deepEqual(failedDeliverySplit(getOrder(db, orderId)!), { total: 13_000, fee: 650, delivery: 3_000, returnFee: 3_000, refund: 6_350 });
+  // 130.00 paid - 10.00 fee (10% of the bid) - 30.00 delivery - 30.00 return = 60.00 back to the winner
+  assert.deepEqual(failedDeliverySplit(getOrder(db, orderId)!), { total: 13_000, fee: 1_000, delivery: 3_000, returnFee: 3_000, refund: 6_000 });
   assert.equal(getOrder(db, orderId)!.status, "refunded");
-  assert.equal(getRefundForOrder(db, orderId)!.amount_cents, 6_350);
+  assert.equal(getRefundForOrder(db, orderId)!.amount_cents, 6_000);
   assert.equal(getPayoutForOrder(db, orderId), undefined, "seller has the item back, so no payout");
   const calls: string[] = [];
   const fake = { ...demo, refund: async (r: string, amt: number) => (calls.push(`${r}:${amt}`), { status: "processed" as const }) } as PaymentProvider;
   await processRefunds(db, () => fake);
-  assert.deepEqual(calls, [`${ref}:6350`]);
+  assert.deepEqual(calls, [`${ref}:6000`]);
 });

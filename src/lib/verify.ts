@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import { tx } from "./db.ts";
 import { AuctionError } from "./auctions.ts";
 import { normalizePhone } from "./sms.ts";
-import { MIN_AGE } from "./rules.ts";
+import { EMAIL_LINK_HOURS, MAX_STRIKES, MIN_AGE } from "./rules.ts";
 
 /**
  * Verification for buyers and sellers, in two steps:
@@ -11,7 +11,8 @@ import { MIN_AGE } from "./rules.ts";
  * 2. ID: a photo of a Ghana Card, passport, driver's licence or voter ID, plus a selfie
  *    holding it. A Bidwell admin compares them and approves or rejects. One ID number can
  *    belong to only one account.
- * Both steps are needed before someone can bid or list an item.
+ * Before either, the member confirms their email address with a link we send.
+ * All of these are needed before someone can bid or list an item.
  */
 
 export const CODE_TTL_MS = 10 * 60_000;
@@ -28,6 +29,8 @@ export const DOC_TYPES = [
 export type DocType = (typeof DOC_TYPES)[number]["value"];
 
 export type Verification = {
+  email: string;
+  emailVerified: boolean;
   phone: string | null;
   phoneVerified: boolean;
   idStatus: "none" | "pending" | "verified" | "rejected";
@@ -38,28 +41,35 @@ export type Verification = {
 const hash = (code: string) => crypto.createHash("sha256").update(code).digest("hex");
 
 export function verificationFor(db: DatabaseSync, userId: number): Verification {
-  const u = db.prepare(`SELECT phone, phone_verified_at, id_status FROM users WHERE id = ?`).get(userId) as
-    | { phone: string | null; phone_verified_at: number | null; id_status: Verification["idStatus"] }
+  const u = db.prepare(`SELECT email, email_verified_at, phone, phone_verified_at, id_status FROM users WHERE id = ?`).get(userId) as
+    | { email: string; email_verified_at: number | null; phone: string | null; phone_verified_at: number | null; id_status: Verification["idStatus"] }
     | undefined;
   if (!u) throw new AuctionError("Account not found.");
   const last = db
     .prepare(`SELECT reason FROM id_checks WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 1`)
     .get(userId) as { reason: string | null } | undefined;
   const phoneVerified = u.phone_verified_at != null;
+  const emailVerified = u.email_verified_at != null;
   return {
+    email: u.email,
+    emailVerified,
     phone: u.phone,
     phoneVerified,
     idStatus: u.id_status,
     idReason: u.id_status === "rejected" ? (last?.reason ?? null) : null,
-    verified: phoneVerified && u.id_status === "verified",
+    verified: emailVerified && phoneVerified && u.id_status === "verified",
   };
 }
 
 /** Throws a friendly error unless the user has finished both steps. `doing` completes "Verify your account to …". */
 export function assertVerified(db: DatabaseSync, userId: number, doing: string) {
+  const u = db.prepare(`SELECT role, strikes FROM users WHERE id = ?`).get(userId) as { role: string; strikes: number } | undefined;
+  if (u?.role === "courier") throw new AuctionError(`Delivery partner accounts can't ${doing}. Use a separate personal account.`);
+  if (u && u.strikes >= MAX_STRIKES)
+    throw new AuctionError(`Your account can't ${doing} because it has ${u.strikes} strikes for unpaid wins or items not sent. Contact Bidwell.`);
   const v = verificationFor(db, userId);
   if (v.verified) return;
-  const step = !v.phoneVerified ? "confirm your phone number" : v.idStatus === "pending" ? "wait for your ID check" : "verify your ID";
+  const step = !v.emailVerified ? "confirm your email address" : !v.phoneVerified ? "confirm your phone number" : v.idStatus === "pending" ? "wait for your ID check" : "verify your ID";
   throw new AuctionError(`Verify your account to ${doing}: ${step} on the Verify page.`);
 }
 
@@ -126,6 +136,17 @@ export type IdSubmission = {
 
 const cleanDocNumber = (s: string) => s.trim().toUpperCase().replace(/\s+/g, "");
 
+/** "Ama  K. Mensah" and "mensah ama k" compare the same: lower case, letters only, words sorted. */
+export function nameKey(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/[^a-z\s]/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length > 1)
+    .sort()
+    .join(" ");
+}
+
 /** Checks the typed details before any photo is saved. */
 export function validateIdDetails(db: DatabaseSync, userId: number, d: Pick<IdSubmission, "docType" | "docNumber" | "fullName" | "dateOfBirth">, now = Date.now()) {
   const doc = DOC_TYPES.find((t) => t.value === d.docType);
@@ -145,6 +166,12 @@ export function validateIdDetails(db: DatabaseSync, userId: number, d: Pick<IdSu
     .prepare(`SELECT 1 FROM id_checks WHERE doc_number = ? AND user_id <> ? AND status IN ('pending','approved')`)
     .get(num, userId);
   if (dup) throw new AuctionError("That ID is already linked to another Bidwell account. Contact Bidwell if this is a mistake.");
+  // One person, one account: a different document with the same name and date of birth is the same person.
+  const sameDob = db
+    .prepare(`SELECT full_name FROM id_checks WHERE date_of_birth = ? AND user_id <> ? AND status IN ('pending','approved')`)
+    .all(d.dateOfBirth, userId) as { full_name: string }[];
+  if (sameDob.some((r) => nameKey(r.full_name) === nameKey(d.fullName)))
+    throw new AuctionError("Someone with this name and date of birth already has a Bidwell account. Each person can have one account. Contact Bidwell if this is a mistake.");
   return { needsBack: doc.needsBack, docNumber: num };
 }
 
@@ -219,5 +246,45 @@ export function reviewIdCheck(db: DatabaseSync, checkId: number, adminId: number
 
 /** Marks a user fully verified without the checks. For the seed script and tests only. */
 export function markVerifiedForTesting(db: DatabaseSync, userId: number, phone: string) {
-  db.prepare(`UPDATE users SET phone = ?, phone_verified_at = ?, id_status = 'verified' WHERE id = ?`).run(phone, Date.now(), userId);
+  db.prepare(`UPDATE users SET phone = ?, phone_verified_at = ?, email_verified_at = COALESCE(email_verified_at, ?), id_status = 'verified' WHERE id = ?`).run(phone, Date.now(), Date.now(), userId);
+}
+
+/* ------------------------------ Email address ------------------------------ */
+
+/** Creates a confirm-email link token for the account's current address. At most one a minute. */
+export function startEmailCheck(db: DatabaseSync, userId: number, now = Date.now()): { email: string; token: string } {
+  const u = db.prepare(`SELECT email, email_verified_at FROM users WHERE id = ?`).get(userId) as
+    | { email: string; email_verified_at: number | null }
+    | undefined;
+  if (!u) throw new AuctionError("Account not found.");
+  if (u.email_verified_at) throw new AuctionError("Your email address is already confirmed.");
+  const last = db.prepare(`SELECT MAX(created_at) AS t FROM email_tokens WHERE user_id = ?`).get(userId) as { t: number | null };
+  if (last.t && now - last.t < RESEND_AFTER_MS) throw new AuctionError("We just sent a link. Wait a minute before asking for another.");
+  const token = crypto.randomBytes(24).toString("base64url");
+  db.prepare(`INSERT INTO email_tokens (token_hash, user_id, email, expires_at, created_at) VALUES (?, ?, ?, ?, ?)`).run(
+    hash(token),
+    userId,
+    u.email,
+    now + EMAIL_LINK_HOURS * 3_600_000,
+    now
+  );
+  return { email: u.email, token };
+}
+
+/** Confirms the address the link was sent to, if it is still the account's address. */
+export function confirmEmailToken(db: DatabaseSync, token: string, now = Date.now()): { ok: true; userId: number } | { ok: false; error: string } {
+  if (!/^[\w-]{20,64}$/.test(token)) return { ok: false, error: "That link isn't valid." };
+  const t = db.prepare(`SELECT * FROM email_tokens WHERE token_hash = ?`).get(hash(token)) as
+    | { user_id: number; email: string; expires_at: number; used_at: number | null }
+    | undefined;
+  if (!t) return { ok: false, error: "That link isn't valid." };
+  if (t.used_at) return { ok: false, error: "That link has already been used." };
+  if (t.expires_at < now) return { ok: false, error: "That link has expired. Ask for a new one on the Verify page." };
+  const u = db.prepare(`SELECT email FROM users WHERE id = ?`).get(t.user_id) as { email: string } | undefined;
+  if (!u || u.email.toLowerCase() !== t.email.toLowerCase()) return { ok: false, error: "That link was for a different email address." };
+  tx(db, () => {
+    db.prepare(`UPDATE email_tokens SET used_at = ? WHERE token_hash = ?`).run(now, hash(token));
+    db.prepare(`UPDATE users SET email_verified_at = COALESCE(email_verified_at, ?) WHERE id = ?`).run(now, t.user_id);
+  });
+  return { ok: true, userId: t.user_id };
 }

@@ -234,6 +234,98 @@ CREATE TABLE IF NOT EXISTS delivery_attempts (
   UNIQUE (order_id, attempt_no)
 );
 
+-- What delivery partners earn: a share of the delivery fee per confirmed delivery or return,
+-- a fixed amount per accepted failed attempt, and (negative) the cost of an item damaged in their care.
+CREATE TABLE IF NOT EXISTS rider_earnings (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  courier_id   INTEGER NOT NULL REFERENCES users(id),
+  order_id     INTEGER NOT NULL REFERENCES orders(id),
+  kind         TEXT NOT NULL CHECK (kind IN ('delivery','attempt','return','damage')),
+  attempt_id   INTEGER NOT NULL DEFAULT 0,
+  amount_cents INTEGER NOT NULL,
+  status       TEXT NOT NULL DEFAULT 'owed' CHECK (status IN ('owed','paid')),
+  note         TEXT,
+  created_at   INTEGER NOT NULL,
+  paid_at      INTEGER,
+  UNIQUE (order_id, kind, attempt_id)
+);
+
+-- Money a member owes Bidwell (e.g. a seller's share of a return trip), taken from their next payouts.
+CREATE TABLE IF NOT EXISTS member_charges (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id      INTEGER NOT NULL REFERENCES users(id),
+  order_id     INTEGER REFERENCES orders(id),
+  amount_cents INTEGER NOT NULL,
+  left_cents   INTEGER NOT NULL,
+  reason       TEXT NOT NULL,
+  created_at   INTEGER NOT NULL
+);
+
+-- Links emailed to confirm an address. Only a hash of the token is kept.
+CREATE TABLE IF NOT EXISTS email_tokens (
+  token_hash TEXT PRIMARY KEY,
+  user_id    INTEGER NOT NULL REFERENCES users(id),
+  email      TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  used_at    INTEGER,
+  created_at INTEGER NOT NULL
+);
+
+-- Text messages waiting to go out. Written inside transactions, sent afterwards by sendNotifications().
+CREATE TABLE IF NOT EXISTS notifications (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id    INTEGER REFERENCES users(id),
+  phone      TEXT,
+  body       TEXT NOT NULL,
+  send_after INTEGER NOT NULL,
+  status     TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sent','failed','skipped')),
+  error      TEXT,
+  created_at INTEGER NOT NULL,
+  sent_at    INTEGER
+);
+CREATE INDEX IF NOT EXISTS notifications_due ON notifications(status, send_after);
+CREATE INDEX IF NOT EXISTS notifications_user ON notifications(user_id, id DESC);
+
+-- Wrong passwords and sign-ups, counted per email and per network address.
+CREATE TABLE IF NOT EXISTS login_failures (
+  key          TEXT PRIMARY KEY,
+  count        INTEGER NOT NULL,
+  first_at     INTEGER NOT NULL,
+  locked_until INTEGER
+);
+
+-- One-time codes: password resets, the admin second step and payout changes.
+CREATE TABLE IF NOT EXISTS one_time_codes (
+  purpose    TEXT NOT NULL,
+  owner      TEXT NOT NULL,
+  code_hash  TEXT NOT NULL,
+  data       TEXT,
+  attempts   INTEGER NOT NULL DEFAULT 0,
+  expires_at INTEGER NOT NULL,
+  sent_at    INTEGER NOT NULL,
+  PRIMARY KEY (purpose, owner)
+);
+
+-- Which browsers each member uses, to spot one person running several accounts.
+CREATE TABLE IF NOT EXISTS user_devices (
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  device_id  TEXT NOT NULL,
+  ip         TEXT,
+  first_seen INTEGER NOT NULL,
+  last_seen  INTEGER NOT NULL,
+  PRIMARY KEY (user_id, device_id)
+);
+CREATE INDEX IF NOT EXISTS user_devices_device ON user_devices(device_id);
+
+-- Photos sent with a reported problem, by the winner or the seller.
+CREATE TABLE IF NOT EXISTS dispute_photos (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  dispute_id INTEGER NOT NULL REFERENCES disputes(id),
+  user_id    INTEGER NOT NULL REFERENCES users(id),
+  path       TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS order_events (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   order_id   INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
@@ -375,12 +467,48 @@ const ADDED_COLUMNS: [table: string, column: string, definition: string][] = [
   ["auctions", "size", "TEXT NOT NULL DEFAULT 'medium'"],
   ["auctions", "pickup_city", "TEXT"],
   ["auctions", "pickup_region", "TEXT"],
+  // Strikes for unpaid wins and items never sent. MAX_STRIKES stops bidding and selling.
+  ["users", "strikes", "INTEGER NOT NULL DEFAULT 0"],
+  // Deadlines: the winner must pay by pay_by, the seller have it ready by ship_by.
+  ["orders", "pay_by", "INTEGER"],
+  ["orders", "ship_by", "INTEGER"],
+  ["orders", "ready_at", "INTEGER"],
+  // 0 for the auction winner, 1 when the item was offered to the runner-up after the winner didn't pay.
+  ["orders", "offer_round", "INTEGER NOT NULL DEFAULT 0"],
+  // Optional map pin the winner drops at their address, checked against failed-attempt locations.
+  ["orders", "ship_lat", "REAL"],
+  ["orders", "ship_lng", "REAL"],
+  // A signature delivery needs a handover photo and a Bidwell check before the release clock starts.
+  ["orders", "delivery_photo", "TEXT"],
+  ["orders", "delivery_review", "TEXT"],
+  // Why the item is going back: 'failed_delivery' (3 attempts) or 'dispute' (refund after return).
+  ["orders", "return_kind", "TEXT"],
+  // Bidwell can throw out a failed attempt it doesn't believe.
+  ["delivery_attempts", "voided", "INTEGER NOT NULL DEFAULT 0"],
+  // A payment that succeeded but didn't match the order (e.g. an old checkout link). Bidwell gives it back.
+  ["payments", "mismatch", "INTEGER NOT NULL DEFAULT 0"],
+  // Payouts wait until this time after payout details change.
+  ["payout_accounts", "hold_until", "INTEGER"],
+  // When this session passed the admin text-message check.
+  ["sessions", "admin_ok_at", "INTEGER"],
+  // Email confirmation by link. Accounts that existed before this was added are counted as confirmed.
+  ["users", "email_verified_at", "INTEGER"],
+  // A delivery partner that is a registered, insured courier company (needed for expensive items).
+  ["users", "insured", "INTEGER NOT NULL DEFAULT 0"],
+  // The rider photographs the item when collecting it, so damage on the way can be pinned down.
+  ["orders", "pickup_photo", "TEXT"],
+  ["orders", "picked_up_at", "INTEGER"],
+  // Who pays the return trip after an upheld report: 'seller', 'buyer' or 'split'.
+  ["orders", "return_paid_by", "TEXT"],
 ];
 
 function migrate(db: DatabaseSync) {
   for (const [table, column, definition] of ADDED_COLUMNS) {
     const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
-    if (!cols.some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    if (!cols.some((c) => c.name === column)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+      if (table === "users" && column === "email_verified_at") db.exec(`UPDATE users SET email_verified_at = created_at`);
+    }
   }
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS users_verified_phone ON users(phone) WHERE phone_verified_at IS NOT NULL`);
 }

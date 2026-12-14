@@ -15,7 +15,7 @@ test("How it Works quotes rule numbers from rules.ts instead of typing them in",
 
 test("How it Works covers every topic the site links to", () => {
   const src = fs.readFileSync(PAGE, "utf8");
-  for (const id of ["verify", "bidding", "winning", "escrow", "delivery", "problems", "failed", "fees", "selling", "payouts", "statuses"]) {
+  for (const id of ["verify", "bidding", "winning", "escrow", "delivery", "problems", "failed", "fees", "riders", "selling", "payouts", "safety", "statuses"]) {
     assert.ok(src.includes(`["${id}",`), `missing section #${id}`);
   }
   // Every /how-it-works#anchor used elsewhere in the app must exist on the page.

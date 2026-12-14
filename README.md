@@ -12,12 +12,26 @@ Any change to how the site behaves must update that page in the same PR, and its
 
 ## Verification
 
-Everyone confirms a phone number (6-digit SMS code: 10 minutes to use it, 5 tries, at most 5 texts an
+Everyone confirms their email address (a link, valid 24 hours, sent by SMTP with `EMAIL_PROVIDER=smtp`,
+or shown on screen when it's empty) and a phone number (6-digit SMS code: 10 minutes to use it, 5 tries, at most 5 texts an
 hour) and sends an ID (Ghana Card, passport, driver's licence or voter ID, plus a selfie holding it)
 before they can bid or list. Admins approve or reject ID checks on `/admin`. A phone number or ID
 number can belong to only one account, and members must be 18 or older. ID photos are private
 (`KYC_DIR`, default `data/kyc`) and shown only to the member and admins. SMS goes through Hubtel or
 Arkesel (`SMS_PROVIDER`); with neither set in development, the code is shown on screen.
+
+## Delivery partners and who pays when things go wrong
+
+- Riders photograph the item at pickup and at handover. They earn `RIDER_SHARE_PERCENT` (85) of
+  the delivery fee per confirmed delivery or return and `FAILED_ATTEMPT_PAY` per accepted failed
+  attempt. `/admin` lists what's owed; `/deliveries` shows each rider their pay.
+- Items that sold above `INSURED_COURIER_ABOVE` (2000) can only be assigned to partners marked as
+  registered, insured courier companies.
+- Upheld report, item goes back: the admin picks who pays the return trip (seller, who also gets a
+  strike; winner, from their refund; or half each). A seller's share is taken from their next payouts.
+- Damaged on the way (fine in the pickup photo): winner refunded in full, seller paid, rider charged
+  the sale price against their pay.
+- Auction sales are final: there's no "changed my mind" report.
 
 ## Delivery prices
 
@@ -30,16 +44,18 @@ region and another region. The table starts with placeholder prices; set real on
 
 | Step | Money |
 | --- | --- |
-| Winner gives an address; delivery is priced on the item's size and distance (same city / same region / another region) | Not paid yet |
-| Winner pays the winning bid plus the delivery fee | Held by Bidwell (`escrow_status = held`) |
-| Seller hands the item to a Bidwell delivery partner | Still held; the winner gets a 6-digit delivery code |
-| Delivery partner confirms handover with the winner's code or signature | Still held; 6-hour window starts |
-| Winner accepts the item as in good condition | Released at once to the seller: total less the 5% fee (`PLATFORM_FEE_PERCENT`, of the buyer's total) and the delivery fee |
-| 6 hours pass with no acceptance and no report | Released to the seller |
-| Winner reports a problem (any time after paying, until the window ends) | Frozen until an admin decides |
-| Admin decides | Refund the winner (in full), pay the seller, or let the order continue |
-| Partner fails to deliver 3 times (photo + GPS + note each time) | Item goes back to the seller, who gives the partner a return code |
-| Partner confirms the return | Winner refunded the total less the 5% fee, the delivery fee and the return fee (same as delivery) |
+| Winner gives an address (and optionally a map pin); delivery is priced on the item's size and distance | Not paid yet. The winner has `PAYMENT_DEADLINE_HOURS` (48) to pay, or gets a strike and the runner-up is offered the item once |
+| Winner pays the winning bid plus the delivery fee | Held by Bidwell (`escrow_status = held`). Changing the address cancels any checkout already started |
+| Seller marks the item ready for collection within `DISPATCH_DEADLINE_HOURS` (72) | Still held. If the seller misses it, the winner is refunded in full and the seller gets a strike |
+| An admin assigns a delivery partner (never the buyer or seller) | Still held; the winner gets a 6-digit delivery code by text and on the order page |
+| Partner confirms handover with the winner's code | Still held; the check period starts (6 daytime hours, 24 for electronics, 07:00 to 21:00 only) |
+| Partner confirms with a signature instead (needs a handover photo) | Still held; no clock until an admin approves the proof |
+| Winner accepts the item | Released at once to the seller: total less the 10% fee (`PLATFORM_FEE_PERCENT`, of the winning bid; `FEE_BASE=total` to include delivery) and the delivery fee |
+| Check period passes with no acceptance and no report | Released to the seller |
+| Winner reports a problem, with up to 3 photos (any time after paying, until the check period ends) | Frozen until an admin decides |
+| Admin decides | Refund now (never arrived), collect the item then refund in full, pay the seller, or let the order continue |
+| Partner fails to deliver 3 times (photo + accurate GPS each time, 4 hours apart, near the pin if there is one) | An admin reviews; if genuine the item goes back to the seller, who gives the partner a return code |
+| Partner confirms the return | Winner refunded the total less the fee, the delivery fee and the return fee (same as delivery); in full after an upheld report |
 
 - Payouts go to the seller's bank account or mobile money wallet via Paystack Transfers;
   refunds go back through Paystack Refunds. Both are queued, claimed before sending (so they
@@ -50,8 +66,13 @@ region and another region. The table starts with placeholder prices; set real on
 - A failed attempt needs a photo taken at the address, the phone's GPS location and a note.
   Photos are stored privately (`PROOF_DIR`, default `data/proofs`) and shown only to the buyer,
   seller, partner and admins.
-- `/admin` (emails in `ADMIN_EMAILS`) shows held and frozen money, open reports, payouts,
-  refunds, and lets an admin record an offline payment made into Bidwell's own account.
+- `/admin` (emails in `ADMIN_EMAILS`, whose verified phones are in `ADMIN_PHONES`, after a texted
+  code each sign-in) shows held and frozen money, orders to assign, delivery checks, open
+  reports, payouts, refunds, payments to give back, linked accounts and strikes, and lets an
+  admin record an offline payment made into Bidwell's own account.
+- Texts (won, outbid, paid, on its way, delivered, failed attempts, 1 hour before release,
+  payout changes) are queued in `notifications` and sent by the cron job and page loads. Members
+  also see them on My account.
 - Releases happen on page loads and from `GET /api/cron/escrow` (send
   `Authorization: Bearer $CRON_SECRET`); schedule that every 5 minutes in production.
 
@@ -114,7 +135,7 @@ NEXT_PUBLIC_CURRENCY=GHS npm run package:cpanel   # -> dist/bidwell-cpanel.zip
 2. Upload `bidwell-cpanel.zip` to the application root with File Manager and extract it.
 3. Add the variables from `.env.example` in the app's Environment variables, with
    `DATA_DIR=/home/<user>/bidwell-data` (outside the app root and `public_html`), `APP_URL`,
-   `ADMIN_EMAILS` and a long random `CRON_SECRET`. Restart the app.
+   `ADMIN_EMAILS`, `ADMIN_PHONES` and a long random `CRON_SECRET`. Restart the app.
 4. Cron Jobs → every 5 minutes:
    `curl -fsS -H "Authorization: Bearer <CRON_SECRET>" https://<your-site>/api/cron/escrow >/dev/null`
 5. To update: build a new zip, extract it over the old one, restart. `DATA_DIR` is untouched.
@@ -135,20 +156,34 @@ ordinary SQLite either way.
 To try the full flow without keys, set `PAYMENTS_DEMO=1` to get a pretend checkout. Never turn
 that on in production.
 
+### Launch checklist (real money)
+
+1. Start from a fresh `DATA_DIR` (new empty database and folders), so no test accounts, test
+   admins or pretend payments carry over.
+2. Set `LIVE_MODE=1`. The site refuses to run until demo payments and demo SMS are off and live
+   Paystack keys, Hubtel, SMTP email, `CRON_SECRET`, `ADMIN_EMAILS`, `ADMIN_PHONES` and an https
+   `APP_URL` are set. Every page shows what's missing.
+3. Sign up with each admin email yourself, confirm the emailed link, verify the phone listed in
+   `ADMIN_PHONES`, then sign in and confirm the texted code. Admins need both confirmed.
+4. Set up the cron job, and check Paystack keeps funds in your balance for payouts.
+
 ## Tests
 
 ```bash
 npm test
 ```
 
-Covers escrow holds and releases, the 6-hour window, auto-confirmation, disputes (refund /
+Covers escrow holds and releases, the daytime check period, disputes (refund /
 release / resume), payout and refund processing and retries, bid rules, closing and winner selection, the order/shipping state machine, payment
 recording (double notifications, underpayment, wrong currency) and the Paystack client
-(endpoint calls and webhook signatures).
+(endpoint calls and webhook signatures). `tests/loopholes.test.ts` tries each loophole from the
+2026-12 review and checks it is closed.
 
 ## Not built yet
 
-- Email/SMS notifications (outbid, won, shipped)
-- Anti-sniping (extending the end time when a bid lands in the last minutes)
-- Admin moderation of listings, and photo uploads on dispute reports
+- Admin moderation of listings (listings with phone numbers, emails or links are refused)
+- Changing the email on an account (password resets use the verified phone)
+- Paying riders automatically: `/admin` lists what each rider is owed and you mark it paid
+- Photos when a rider collects a disputed item from the winner for its return
 - Verifying payout account names with Paystack before saving
+- Checking Ghana Card details against the national register

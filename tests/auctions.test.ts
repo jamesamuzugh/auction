@@ -10,7 +10,9 @@ import {
   getOrderForAuction,
   setShippingAddress,
   markPaidOffline,
-  markShipped,
+  markReadyForCollection,
+  assignCourier,
+  confirmPickup,
   confirmDeliveryByPartner,
   addDeliveryPartner,
   minimumNextBid,
@@ -116,16 +118,19 @@ test("closing picks the highest bidder and the order runs through to delivery", 
   assert.equal(getOrderForAuction(db, id)!.escrow_status, "held");
   const rider = registerUser(db, "rider@example.com", "Rider", "password123");
   addDeliveryPartner(db, "rider@example.com", "DHL");
-  assert.throws(() => markShipped(db, o.id, seller.id, alice.id, "TRACK123"), /delivery partner/);
-  markShipped(db, o.id, seller.id, rider.id, "TRACK123");
+  assert.throws(() => markReadyForCollection(db, o.id, alice.id), /Only the seller/);
+  markReadyForCollection(db, o.id, seller.id);
+  assert.throws(() => assignCourier(db, o.id, alice.id, "TRACK123"), /delivery partner/);
+  assignCourier(db, o.id, rider.id, "TRACK123");
+  confirmPickup(db, o.id, rider.id, "pickup.jpg");
   assert.throws(
     () => setShippingAddress(db, o.id, bob.id, { name: "Bob", phone: "1", line1: "a", city: "c", region: "r", country: "k" }),
     /already paid/
   );
   const code = getOrderForAuction(db, id)!.delivery_code!;
   assert.match(code, /^\d{6}$/);
-  assert.throws(() => confirmDeliveryByPartner(db, o.id, bob.id, { method: "code", code, recipientName: "Bob" }), /isn't assigned/);
-  confirmDeliveryByPartner(db, o.id, rider.id, { method: "code", code, recipientName: "Bob" });
+  assert.throws(() => confirmDeliveryByPartner(db, o.id, bob.id, { method: "code", code, recipientName: "Bob", photoPath: "hand.jpg" }), /isn't assigned/);
+  confirmDeliveryByPartner(db, o.id, rider.id, { method: "code", code, recipientName: "Bob", photoPath: "hand.jpg" });
   const done = getOrderForAuction(db, id)!;
   assert.equal(done.delivery_method, "code");
   assert.equal(done.status, "delivered");
@@ -133,7 +138,7 @@ test("closing picks the highest bidder and the order runs through to delivery", 
   assert.equal(done.tracking_number, "TRACK123");
   assert.deepEqual(
     orderEvents(db, o.id).map((e) => e.status),
-    ["awaiting_address", "awaiting_payment", "paid", "shipped", "delivered"]
+    ["awaiting_address", "awaiting_payment", "paid", "paid", "shipped", "shipped", "delivered"]
   );
 });
 

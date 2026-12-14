@@ -4,7 +4,24 @@ import { tx } from "./db.ts";
 import { formatMoney } from "./money.ts";
 import { quoteDelivery } from "./delivery.ts";
 import { SIZES } from "./places.ts";
-import { disputeWindowMs, hoursText, MAX_AUCTION_DAYS, MAX_CODE_ATTEMPTS, MAX_DELIVERY_ATTEMPTS } from "./rules.ts";
+import {
+  ANTI_SNIPE_MINUTES,
+  BIG_BID_MULTIPLE,
+  dispatchDeadlineHours,
+  hoursText,
+  insuredCourierAbove,
+  MAX_AUCTION_DAYS,
+  MAX_CODE_ATTEMPTS,
+  MAX_DELIVERY_ATTEMPTS,
+  MAX_DISTANCE_FROM_PIN_M,
+  MAX_GPS_ACCURACY_M,
+  MIN_HOURS_BETWEEN_ATTEMPTS,
+  paymentDeadlineHours,
+  releaseTimeFor,
+} from "./rules.ts";
+import { cancelScheduled, notify } from "./notify.ts";
+import { linkedToSeller } from "./linked.ts";
+import { earnAttempts, earnDelivery, earnReturn } from "./riders.ts";
 
 export { MAX_CODE_ATTEMPTS, MAX_DELIVERY_ATTEMPTS } from "./rules.ts";
 
@@ -98,6 +115,19 @@ export type Order = {
   release_at: number | null;
   created_at: number;
   updated_at: number;
+  auction_category: string;
+  pay_by: number | null;
+  ship_by: number | null;
+  ready_at: number | null;
+  offer_round: number;
+  ship_lat: number | null;
+  ship_lng: number | null;
+  delivery_photo: string | null;
+  delivery_review: "pending" | "approved" | null;
+  return_kind: "failed_delivery" | "dispute" | null;
+  pickup_photo: string | null;
+  picked_up_at: number | null;
+  return_paid_by: "seller" | "buyer" | "split" | null;
 };
 
 export class AuctionError extends Error {}
@@ -145,9 +175,24 @@ export type NewAuction = {
   endsAt: number;
 };
 
+/**
+ * True if the text looks like it carries a way to reach someone off Bidwell: a phone number,
+ * an email address, a web link or a WhatsApp/Telegram/Instagram handle.
+ */
+export function hasContactDetails(text: string): boolean {
+  const digits = text.replace(/[\s\-().]/g, "");
+  if (/\d{9,}/.test(digits)) return true;
+  if (/[^\s@]+@[^\s@]+\.[a-z]{2,}/i.test(text)) return true;
+  if (/(https?:\/\/|www\.|\b[a-z0-9-]+\.(com|gh|net|org|me|ly|io)\b)/i.test(text)) return true;
+  if (/\b(whats\s?app|telegram|wa\.me|instagram|snapchat|call me|text me)\b/i.test(text)) return true;
+  return false;
+}
+
 export function createAuction(db: DatabaseSync, input: NewAuction, now = Date.now()): number {
   if (!input.title.trim()) throw new AuctionError("Give the item a title.");
   if (!input.description.trim()) throw new AuctionError("Add a description.");
+  if (hasContactDetails(input.title) || hasContactDetails(input.description))
+    throw new AuctionError("Listings can't include phone numbers, emails, links or social handles. Buyers and sellers deal through Bidwell so both stay protected.");
   if (!Number.isInteger(input.startingBidCents) || input.startingBidCents <= 0)
     throw new AuctionError("Starting bid must be more than zero.");
   if (!Number.isInteger(input.minIncrementCents) || input.minIncrementCents <= 0)
@@ -201,17 +246,25 @@ export function closeDueAuctions(db: DatabaseSync, now = Date.now()): number {
         const o = db
           .prepare(
             // Delivery is priced once the winner gives an address (see setShippingAddress).
-            `INSERT OR IGNORE INTO orders (auction_id, buyer_id, seller_id, amount_cents, delivery_fee_cents, total_cents, return_fee_cents, created_at, updated_at)
-             VALUES (?, ?, ?, ?, 0, ?, 0, ?, ?)`
+            `INSERT OR IGNORE INTO orders (auction_id, buyer_id, seller_id, amount_cents, delivery_fee_cents, total_cents, return_fee_cents, pay_by, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 0, ?, 0, ?, ?, ?)`
           )
-          .run(id, a.current_bidder_id, a.seller_id, a.current_bid_cents, a.current_bid_cents, now, now);
+          .run(id, a.current_bidder_id, a.seller_id, a.current_bid_cents, a.current_bid_cents, payByFrom(now), now, now);
         if (o.changes) {
+          const orderId = Number(o.lastInsertRowid);
           db.prepare(`INSERT INTO order_events (order_id, status, note, created_at) VALUES (?, ?, ?, ?)`).run(
-            Number(o.lastInsertRowid),
+            orderId,
             "awaiting_address",
-            "Auction won. Waiting for the winner's shipping address.",
+            `Auction won. The winner has ${hoursText(paymentDeadlineHours())} to add an address and pay.`,
             now
           );
+          notify(
+            db,
+            a.current_bidder_id,
+            `Bidwell: you won "${a.title}" for ${formatMoney(a.current_bid_cents)}. Add your address and pay within ${hoursText(paymentDeadlineHours())} (order #${orderId}) or it goes to the next bidder.`,
+            now
+          );
+          notify(db, a.seller_id, `Bidwell: "${a.title}" sold for ${formatMoney(a.current_bid_cents)}. Don't hand it over until the order shows Paid (order #${orderId}).`, now);
         }
       }
     });
@@ -219,12 +272,20 @@ export function closeDueAuctions(db: DatabaseSync, now = Date.now()): number {
   return due.length;
 }
 
+/** The payment deadline for an order opened (or re-offered) at `now`. */
+export function payByFrom(now: number): number {
+  return now + paymentDeadlineHours() * 3_600_000;
+}
+
+export class BigBidError extends AuctionError {}
+
 export function placeBid(
   db: DatabaseSync,
   auctionId: number,
   userId: number,
   amountCents: number,
-  now = Date.now()
+  now = Date.now(),
+  opts: { confirmBig?: boolean } = {}
 ): Auction {
   if (!Number.isInteger(amountCents) || amountCents <= 0) throw new AuctionError("Enter a valid bid amount.");
   closeDueAuctions(db, now);
@@ -236,6 +297,16 @@ export function placeBid(
     if (a.current_bidder_id === userId) throw new AuctionError("You're already the highest bidder.");
     const min = minimumNextBid(a);
     if (amountCents < min) throw new AuctionError(`Your bid must be at least ${formatMoney(min)}.`);
+    if (amountCents > min * BIG_BID_MULTIPLE && !opts.confirmBig)
+      throw new BigBidError(
+        `${formatMoney(amountCents)} is more than ${BIG_BID_MULTIPLE} times the lowest bid allowed (${formatMoney(min)}). If you win you must pay it. Tick "I mean this amount" and bid again to confirm.`
+      );
+    const link = linkedToSeller(db, userId, a.seller_id);
+    if (link) throw new AuctionError(`You can't bid on this listing: your account is linked to the seller's (${link}). Contact Bidwell if this is a mistake.`);
+    // Anti-sniping: a bid near the end gives everyone else time to answer it.
+    const snipeMs = ANTI_SNIPE_MINUTES * 60_000;
+    if (a.ends_at - now < snipeMs) db.prepare(`UPDATE auctions SET ends_at = ? WHERE id = ?`).run(now + snipeMs, auctionId);
+    const outbid = a.current_bidder_id;
     db.prepare(`INSERT INTO bids (auction_id, user_id, amount_cents, created_at) VALUES (?, ?, ?, ?)`).run(
       auctionId,
       userId,
@@ -245,6 +316,9 @@ export function placeBid(
     db.prepare(
       `UPDATE auctions SET current_bid_cents = ?, current_bidder_id = ?, bid_count = bid_count + 1 WHERE id = ?`
     ).run(amountCents, userId, auctionId);
+    if (outbid != null && outbid !== userId) {
+      notify(db, outbid, `Bidwell: you've been outbid on "${a.title}". The bid is now ${formatMoney(amountCents)}.`, now);
+    }
   });
   return getAuction(db, auctionId)!;
 }
@@ -323,7 +397,7 @@ export function cancelAuction(db: DatabaseSync, auctionId: number, userId: numbe
 /* ---------------------------------- Orders ---------------------------------- */
 
 const ORDER_SELECT = `
-  SELECT o.*, a.title AS auction_title, a.image_path, bu.name AS buyer_name, bu.email AS buyer_email,
+  SELECT o.*, a.title AS auction_title, a.image_path, a.category AS auction_category, bu.name AS buyer_name, bu.email AS buyer_email,
          se.name AS seller_name, COALESCE(co.company, co.name) AS courier_name
   FROM orders o
   JOIN auctions a ON a.id = o.auction_id
@@ -358,6 +432,9 @@ export type ShippingAddress = {
   region: string;
   postal?: string;
   country: string;
+  /** Optional map pin from the winner's phone, so failed-attempt locations can be checked. */
+  lat?: number | null;
+  lng?: number | null;
 };
 
 export function setStatus(db: DatabaseSync, orderId: number, status: OrderStatus, note: string, now: number) {
@@ -368,6 +445,22 @@ export function setStatus(db: DatabaseSync, orderId: number, status: OrderStatus
     note,
     now
   );
+}
+
+function validPin(lat: number | null | undefined, lng: number | null | undefined) {
+  if (lat == null || lng == null || !Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  if (Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+  return { lat, lng };
+}
+
+/** Straight-line distance in metres between two points. */
+export function distanceM(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const r = 6_371_000;
+  const rad = Math.PI / 180;
+  const dLat = (lat2 - lat1) * rad;
+  const dLng = (lng2 - lng1) * rad;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLng / 2) ** 2;
+  return 2 * r * Math.asin(Math.sqrt(h));
 }
 
 export function requireOrder(db: DatabaseSync, orderId: number): Order {
@@ -389,12 +482,14 @@ export function setShippingAddress(db: DatabaseSync, orderId: number, userId: nu
   for (const k of ["name", "phone", "line1", "city", "region", "country"] as const) {
     if (!addr[k]?.trim()) throw new AuctionError("Fill in every required address field.");
   }
+  if (hasContactDetails(addr.name)) throw new AuctionError("Put only the recipient's name in the name box.");
+  const pin = validPin(addr.lat, addr.lng);
   const a = getAuction(db, o.auction_id)!;
   const { feeCents } = quoteDelivery(db, a.size, { city: a.pickup_city, region: a.pickup_region }, { city: addr.city, region: addr.region });
   tx(db, () => {
     db.prepare(
       `UPDATE orders SET ship_name=?, ship_phone=?, ship_line1=?, ship_line2=?, ship_city=?, ship_region=?,
-         ship_postal=?, ship_country=?, delivery_fee_cents=?, return_fee_cents=?, total_cents=amount_cents + ?, updated_at=? WHERE id = ?`
+         ship_postal=?, ship_country=?, ship_lat=?, ship_lng=?, delivery_fee_cents=?, return_fee_cents=?, total_cents=amount_cents + ?, updated_at=? WHERE id = ?`
     ).run(
       addr.name.trim(),
       addr.phone.trim(),
@@ -404,12 +499,16 @@ export function setShippingAddress(db: DatabaseSync, orderId: number, userId: nu
       addr.region.trim(),
       addr.postal?.trim() || null,
       addr.country.trim(),
+      pin?.lat ?? null,
+      pin?.lng ?? null,
       feeCents,
       feeCents,
       feeCents,
       now,
       orderId
     );
+    // Any checkout started for the old total is now void, so it can't be used to pay the old amount.
+    db.prepare(`UPDATE payments SET status = 'failed', updated_at = ? WHERE order_id = ? AND status = 'pending'`).run(now, orderId);
     if (o.status === "awaiting_address") {
       setStatus(db, orderId, "awaiting_payment", `Shipping address added. Delivery costs ${formatMoney(feeCents)}. Waiting for payment.`, now);
     } else {
@@ -432,86 +531,154 @@ export function markPaidOffline(db: DatabaseSync, orderId: number, note: string,
   const o = requireOrder(db, orderId);
   if (o.status !== "awaiting_payment") throw new AuctionError("This order isn't waiting for payment.");
   tx(db, () => {
-    db.prepare(`UPDATE orders SET escrow_status = 'held' WHERE id = ?`).run(orderId);
+    markOrderPaid(db, o, now);
     setStatus(db, orderId, "paid", `Bidwell confirmed payment of ${formatMoney(o.total_cents)} received${note.trim() ? ` (${note.trim()})` : ""}. Held in escrow.`, now);
   });
 }
 
-export type DeliveryPartner = { id: number; name: string; company: string | null; email: string };
+export type DeliveryPartner = { id: number; name: string; company: string | null; email: string; insured: number };
 
 export function listDeliveryPartners(db: DatabaseSync): DeliveryPartner[] {
   return db
-    .prepare(`SELECT id, name, company, email FROM users WHERE role = 'courier' ORDER BY COALESCE(company, name)`)
+    .prepare(`SELECT id, name, company, email, insured FROM users WHERE role = 'courier' ORDER BY COALESCE(company, name)`)
     .all() as DeliveryPartner[];
 }
 
-/** An admin turns an existing account into a delivery partner account. */
-export function addDeliveryPartner(db: DatabaseSync, email: string, company: string) {
+/** Items that sold for more than INSURED_COURIER_ABOVE need a registered, insured courier company. */
+export function needsInsuredCourier(o: Pick<Order, "amount_cents">): boolean {
+  return o.amount_cents > Math.round(insuredCourierAbove() * 100);
+}
+
+function pickPartner(db: DatabaseSync, o: Order, courierId: number, missing: string) {
+  const partner = db.prepare(`SELECT id, name, company, insured FROM users WHERE id = ? AND role = 'courier'`).get(courierId) as
+    | { id: number; name: string; company: string | null; insured: number }
+    | undefined;
+  if (!partner) throw new AuctionError(missing);
+  if (partner.id === o.buyer_id || partner.id === o.seller_id)
+    throw new AuctionError("A delivery partner can't deliver an order they are buying or selling.");
+  if (needsInsuredCourier(o) && !partner.insured)
+    throw new AuctionError(`This item sold for more than ${formatMoney(Math.round(insuredCourierAbove() * 100))}, so it must go with a registered, insured courier company.`);
+  return partner;
+}
+
+/**
+ * An admin turns an existing account into a delivery partner account. `insured` marks a
+ * registered courier company with insurance, which expensive items need.
+ */
+export function addDeliveryPartner(db: DatabaseSync, email: string, company: string, insured = false) {
   if (!company.trim()) throw new AuctionError("Enter the delivery company's name.");
-  const r = db.prepare(`UPDATE users SET role = 'courier', company = ? WHERE email = ?`).run(company.trim(), email.trim().toLowerCase());
+  const r = db
+    .prepare(`UPDATE users SET role = 'courier', company = ?, insured = ? WHERE email = ?`)
+    .run(company.trim(), insured ? 1 : 0, email.trim().toLowerCase());
   if (!r.changes) throw new AuctionError("No account uses that email. Ask the rider to sign up first.");
 }
 
 export function removeDeliveryPartner(db: DatabaseSync, userId: number) {
   const busy = db.prepare(`SELECT 1 FROM orders WHERE courier_id = ? AND status = 'shipped' LIMIT 1`).get(userId);
   if (busy) throw new AuctionError("This partner still has deliveries in progress.");
-  db.prepare(`UPDATE users SET role = 'member', company = NULL WHERE id = ?`).run(userId);
+  db.prepare(`UPDATE users SET role = 'member', company = NULL, insured = 0 WHERE id = ?`).run(userId);
+}
+
+/** Marks an order paid and starts the seller's clock to have the item ready. Call inside a transaction. */
+export function markOrderPaid(db: DatabaseSync, o: Pick<Order, "id" | "seller_id" | "auction_title">, now: number) {
+  const shipBy = now + dispatchDeadlineHours() * 3_600_000;
+  db.prepare(`UPDATE orders SET escrow_status = 'held', ship_by = ? WHERE id = ?`).run(shipBy, o.id);
+  notify(
+    db,
+    o.seller_id,
+    `Bidwell: order #${o.id} ("${o.auction_title}") is paid. Mark it ready for collection within ${hoursText(dispatchDeadlineHours())} and a Bidwell partner will pick it up.`,
+    now
+  );
 }
 
 /**
- * The seller hands the item to a Bidwell delivery partner. A 6-digit delivery code is created;
- * only the winner (and admins) can see it, and the partner needs it, or the winner's signature,
- * to confirm delivery.
+ * The seller says the item is packed and ready. Bidwell then assigns a delivery partner. Sellers
+ * don't pick their own rider, so a seller can't team up with one to fake a delivery.
  */
-export function markShipped(
-  db: DatabaseSync,
-  orderId: number,
-  userId: number,
-  courierId: number,
-  tracking: string,
-  now = Date.now()
-) {
+export function markReadyForCollection(db: DatabaseSync, orderId: number, userId: number, now = Date.now()) {
   const o = requireOrder(db, orderId);
-  if (o.seller_id !== userId) throw new AuctionError("Only the seller can hand the item to a delivery partner.");
-  if (o.status !== "paid") throw new AuctionError("Wait for payment before shipping.");
-  const partner = db.prepare(`SELECT id, name, company FROM users WHERE id = ? AND role = 'courier'`).get(courierId) as
-    | { id: number; name: string; company: string | null }
-    | undefined;
-  if (!partner) throw new AuctionError("Choose a delivery partner.");
+  if (o.seller_id !== userId) throw new AuctionError("Only the seller can do this.");
+  if (o.status !== "paid") throw new AuctionError("Wait for payment before getting the item ready.");
+  if (o.ready_at) throw new AuctionError("You've already said it's ready. Bidwell is arranging collection.");
+  tx(db, () => {
+    db.prepare(`UPDATE orders SET ready_at = ? WHERE id = ?`).run(now, o.id);
+    db.prepare(`INSERT INTO order_events (order_id, status, note, created_at) VALUES (?, ?, ?, ?)`).run(
+      o.id,
+      "paid",
+      "The seller has the item ready for collection. Bidwell is assigning a delivery partner.",
+      now
+    );
+  });
+}
+
+/**
+ * A Bidwell admin gives the order to a delivery partner, who collects it from the seller. A
+ * 6-digit delivery code is created; only the winner (and admins) can see it. The partner can't
+ * be the buyer or the seller. The caller must check the user is an admin.
+ */
+export function assignCourier(db: DatabaseSync, orderId: number, courierId: number, tracking: string, now = Date.now()) {
+  const o = requireOrder(db, orderId);
+  if (o.status !== "paid") throw new AuctionError("Only paid orders can be given to a delivery partner.");
+  const partner = pickPartner(db, o, courierId, "Choose a delivery partner.");
   const carrier = partner.company ?? partner.name;
   const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, "0");
   tx(db, () => {
     db.prepare(
-      `UPDATE orders SET carrier = ?, courier_id = ?, tracking_number = ?, delivery_code = ?, delivery_code_attempts = 0, shipped_at = ? WHERE id = ?`
-    ).run(carrier, partner.id, tracking.trim() || null, code, now, orderId);
-    setStatus(db, orderId, "shipped", `Handed to ${carrier} for delivery${tracking.trim() ? ` (tracking ${tracking.trim()})` : ""}.`, now);
+      `UPDATE orders SET carrier = ?, courier_id = ?, tracking_number = ?, delivery_code = ?, delivery_code_attempts = 0, shipped_at = ?, ready_at = COALESCE(ready_at, ?) WHERE id = ?`
+    ).run(carrier, partner.id, tracking.trim() || null, code, now, now, orderId);
+    setStatus(db, orderId, "shipped", `Bidwell assigned ${carrier} to collect and deliver it${tracking.trim() ? ` (tracking ${tracking.trim()})` : ""}.`, now);
+    notify(
+      db,
+      o.buyer_id,
+      `Bidwell: "${o.auction_title}" is on its way with ${carrier}. Your delivery code is ${code}. Give it ONLY when the item is in your hands. Never accept or confirm anything for the rider before checking the item.`,
+      now
+    );
+    notify(db, o.seller_id, `Bidwell: ${carrier} will collect order #${o.id}. Only hand it to them, and let them photograph it before they leave.`, now);
   });
 }
 
-
 export type DeliveryProof =
-  | { method: "code"; code: string; recipientName: string }
-  | { method: "signature"; signature: string; recipientName: string };
+  | { method: "code"; code: string; recipientName: string; photoPath?: string | null }
+  | { method: "signature"; signature: string; recipientName: string; photoPath?: string | null };
 
 /**
- * The delivery partner confirms they handed the item over, proven by the winner's delivery code
- * or their signature. This starts the window for reporting a problem (see rules.ts).
+ * The partner collects the item from the seller and photographs it. If it arrives damaged, the
+ * pickup photo and the handover photo show whether it happened on the way.
+ */
+export function confirmPickup(db: DatabaseSync, orderId: number, courierId: number, photoPath: string | null, now = Date.now()) {
+  const o = requireOrder(db, orderId);
+  if (o.courier_id !== courierId) throw new AuctionError("This delivery isn't assigned to you.");
+  if (o.status !== "shipped") throw new AuctionError("This order isn't waiting for collection.");
+  if (o.picked_up_at) throw new AuctionError("You've already collected this item.");
+  if (!photoPath) throw new AuctionError("Take a photo of the item when you collect it.");
+  tx(db, () => {
+    db.prepare(`UPDATE orders SET pickup_photo = ?, picked_up_at = ? WHERE id = ?`).run(photoPath, now, o.id);
+    setStatus(db, o.id, "shipped", `${o.carrier} collected the item from the seller and photographed it.`, now);
+  });
+}
+
+/**
+ * The delivery partner confirms they handed the item over. With the winner's code, the check
+ * period starts at once. A signature also needs a photo of the handover and waits for a Bidwell
+ * admin to check it before the check period starts, because anyone can draw a squiggle.
  */
 export function confirmDeliveryByPartner(db: DatabaseSync, orderId: number, courierId: number, proof: DeliveryProof, now = Date.now()) {
   const o = requireOrder(db, orderId);
   if (o.courier_id !== courierId) throw new AuctionError("This delivery isn't assigned to you.");
   if (o.status !== "shipped") throw new AuctionError("This order isn't out for delivery.");
+  if (!o.picked_up_at) throw new AuctionError("Confirm you collected the item (with a photo) before delivering it.");
   if (!proof.recipientName.trim()) throw new AuctionError("Enter the name of the person who received it.");
+  if (!proof.photoPath) throw new AuctionError("Take a photo of the item being handed over.");
   if (proof.method === "code") {
     if (o.delivery_code_attempts >= MAX_CODE_ATTEMPTS)
-      throw new AuctionError("Too many wrong codes. Take the recipient's signature instead.");
+      throw new AuctionError("Too many wrong codes. Take the recipient's signature and a photo instead.");
     const given = proof.code.replace(/\D/g, "");
     const ok = given.length === 6 && crypto.timingSafeEqual(Buffer.from(given), Buffer.from(o.delivery_code ?? "------"));
     if (!ok) {
       db.prepare(`UPDATE orders SET delivery_code_attempts = delivery_code_attempts + 1 WHERE id = ?`).run(o.id);
       const left = MAX_CODE_ATTEMPTS - o.delivery_code_attempts - 1;
       throw new AuctionError(
-        left > 0 ? `That code doesn't match. ${left} ${left === 1 ? "try" : "tries"} left.` : "Too many wrong codes. Take the recipient's signature instead."
+        left > 0 ? `That code doesn't match. ${left} ${left === 1 ? "try" : "tries"} left.` : "Too many wrong codes. Take the recipient's signature and a photo instead."
       );
     }
   } else {
@@ -519,18 +686,53 @@ export function confirmDeliveryByPartner(db: DatabaseSync, orderId: number, cour
       throw new AuctionError("Ask the recipient to sign in the box.");
   }
   tx(db, () => {
-    db.prepare(`UPDATE orders SET delivery_method = ?, delivery_recipient = ?, delivery_signature = ? WHERE id = ?`).run(
+    db.prepare(`UPDATE orders SET delivery_method = ?, delivery_recipient = ?, delivery_signature = ?, delivery_photo = ? WHERE id = ?`).run(
       proof.method,
       proof.recipientName.trim(),
       proof.method === "signature" ? proof.signature : null,
+      proof.photoPath ?? null,
       o.id
     );
-    confirmDelivery(
-      db,
-      o,
-      now,
-      `${o.carrier} delivered it to ${proof.recipientName.trim()}, confirmed by ${proof.method === "code" ? "the winner's delivery code" : "signature"}.`
-    );
+    if (proof.method === "code") {
+      confirmDelivery(db, o, now, `${o.carrier} delivered it to ${proof.recipientName.trim()}, confirmed by the winner's delivery code.`);
+    } else {
+      db.prepare(`UPDATE orders SET delivered_at = ?, release_at = NULL, delivery_review = 'pending' WHERE id = ?`).run(now, o.id);
+      setStatus(
+        db,
+        o.id,
+        "delivered",
+        `${o.carrier} says it was delivered to ${proof.recipientName.trim()}, by signature and photo. Bidwell is checking this before the seller can be paid.`,
+        now
+      );
+      notify(
+        db,
+        o.buyer_id,
+        `Bidwell: ${o.carrier} marked order #${o.id} delivered by SIGNATURE. If you did not receive "${o.auction_title}", report a problem on your order page now.`,
+        now
+      );
+    }
+  });
+}
+
+/**
+ * An admin checks a signature delivery. Approving starts the check period; rejecting puts the
+ * order back out for delivery. The caller must check the user is an admin.
+ */
+export function reviewSignatureDelivery(db: DatabaseSync, orderId: number, approve: boolean, note: string, now = Date.now()) {
+  const o = requireOrder(db, orderId);
+  if (o.status !== "delivered" || o.delivery_review !== "pending") throw new AuctionError("This delivery isn't waiting for a check.");
+  if (!approve && note.trim().length < 5) throw new AuctionError("Say why the delivery wasn't accepted.");
+  tx(db, () => {
+    if (approve) {
+      db.prepare(`UPDATE orders SET delivery_review = 'approved' WHERE id = ?`).run(o.id);
+      confirmDelivery(db, o, now, `Bidwell checked the signature and photo${note.trim() ? ` (${note.trim()})` : ""}.`);
+    } else {
+      db.prepare(
+        `UPDATE orders SET delivery_review = NULL, delivery_method = NULL, delivery_recipient = NULL, delivery_signature = NULL, delivery_photo = NULL, delivered_at = NULL WHERE id = ?`
+      ).run(o.id);
+      setStatus(db, o.id, "shipped", `Bidwell didn't accept the signature delivery: ${note.trim()}. The item is still out for delivery.`, now);
+      notify(db, o.buyer_id, `Bidwell: we didn't accept the rider's delivery proof for order #${o.id}. It's still out for delivery.`, now);
+    }
   });
 }
 
@@ -545,7 +747,6 @@ export function adminConfirmDelivery(db: DatabaseSync, orderId: number, note: st
   });
 }
 
-
 export type DeliveryAttempt = {
   id: number;
   order_id: number;
@@ -556,6 +757,7 @@ export type DeliveryAttempt = {
   lat: number | null;
   lng: number | null;
   accuracy_m: number | null;
+  voided: number;
   created_at: number;
 };
 
@@ -563,10 +765,21 @@ export function deliveryAttempts(db: DatabaseSync, orderId: number): DeliveryAtt
   return db.prepare(`SELECT * FROM delivery_attempts WHERE order_id = ? ORDER BY attempt_no`).all(orderId) as DeliveryAttempt[];
 }
 
+/** Failed attempts that count (Bidwell can throw out ones it doesn't believe). */
+export function validAttempts(db: DatabaseSync, orderId: number): DeliveryAttempt[] {
+  return deliveryAttempts(db, orderId).filter((t) => !t.voided);
+}
+
+/** True when the partner has recorded every allowed failed attempt and Bidwell hasn't decided yet. */
+export function awaitingReturnReview(db: DatabaseSync, o: Pick<Order, "id" | "status">): boolean {
+  return o.status === "shipped" && validAttempts(db, o.id).length >= MAX_DELIVERY_ATTEMPTS;
+}
+
 /**
- * The delivery partner records a failed attempt, proven by a photo taken at the address, the
- * phone's location and the server time. After the third, the item goes back to the seller: the
- * seller gets a return code to give the partner when they take it back.
+ * The delivery partner records a failed attempt, proven by a photo at the address and the phone's
+ * location. Attempts must be hours apart, the location must be accurate, and if the winner dropped
+ * a map pin it must be near it. The winner is texted after each one. After the last allowed
+ * attempt a Bidwell admin reviews them before the item goes back.
  */
 export function recordFailedAttempt(
   db: DatabaseSync,
@@ -578,37 +791,99 @@ export function recordFailedAttempt(
   const o = requireOrder(db, orderId);
   if (o.courier_id !== courierId) throw new AuctionError("This delivery isn't assigned to you.");
   if (o.status !== "shipped") throw new AuctionError("This order isn't out for delivery.");
+  if (!o.picked_up_at) throw new AuctionError("Confirm you collected the item (with a photo) first.");
   if (!input.photoPath) throw new AuctionError("Take a photo at the address as proof of the visit.");
   if (input.note.trim().length < 5) throw new AuctionError("Say what happened, e.g. nobody home, phone off.");
-  const n = deliveryAttempts(db, orderId).length + 1;
+  const valid = validAttempts(db, orderId);
+  if (valid.length >= MAX_DELIVERY_ATTEMPTS) throw new AuctionError("All attempts are recorded. Bidwell is reviewing them.");
+  const last = valid[valid.length - 1];
+  const gapMs = MIN_HOURS_BETWEEN_ATTEMPTS * 3_600_000;
+  if (last && now - last.created_at < gapMs)
+    throw new AuctionError(`Attempts must be at least ${hoursText(MIN_HOURS_BETWEEN_ATTEMPTS)} apart. Try again after ${new Date(last.created_at + gapMs).toUTCString().slice(17, 22)} GMT.`);
   const gps = input.lat != null && input.lng != null && Number.isFinite(input.lat) && Number.isFinite(input.lng);
+  if (!gps) throw new AuctionError("Turn on location and allow it for this site. A failed attempt needs your location.");
+  if (input.accuracyM == null || !(input.accuracyM <= MAX_GPS_ACCURACY_M))
+    throw new AuctionError(`Your location isn't accurate enough (needs to be within ${MAX_GPS_ACCURACY_M} m). Step outside and try again.`);
+  if (o.ship_lat != null && o.ship_lng != null) {
+    const away = distanceM(input.lat!, input.lng!, o.ship_lat, o.ship_lng);
+    if (away > MAX_DISTANCE_FROM_PIN_M)
+      throw new AuctionError(`You're about ${Math.round(away)} m from the winner's map pin. Go to the address before recording an attempt.`);
+  }
+  const n = deliveryAttempts(db, orderId).length + 1;
+  const count = valid.length + 1;
   tx(db, () => {
     db.prepare(
       `INSERT INTO delivery_attempts (order_id, courier_id, attempt_no, note, photo_path, lat, lng, accuracy_m, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(o.id, courierId, n, input.note.trim().slice(0, 1000), input.photoPath, gps ? input.lat! : null, gps ? input.lng! : null, gps ? input.accuracyM ?? null : null, now);
-    const where = gps ? "location recorded" : "no location from the phone";
-    if (n < MAX_DELIVERY_ATTEMPTS) {
-      setStatus(db, o.id, "shipped", `Delivery attempt ${n} of ${MAX_DELIVERY_ATTEMPTS} failed: ${input.note.trim()} (photo taken, ${where}).`, now);
+    ).run(o.id, courierId, n, input.note.trim().slice(0, 1000), input.photoPath, input.lat!, input.lng!, input.accuracyM ?? null, now);
+    if (count < MAX_DELIVERY_ATTEMPTS) {
+      setStatus(db, o.id, "shipped", `Delivery attempt ${count} of ${MAX_DELIVERY_ATTEMPTS} failed: ${input.note.trim()} (photo and location recorded).`, now);
+      notify(
+        db,
+        o.buyer_id,
+        `Bidwell: ${o.carrier} couldn't deliver order #${o.id} (attempt ${count} of ${MAX_DELIVERY_ATTEMPTS}): ${input.note.trim()}. The next try is in ${hoursText(MIN_HOURS_BETWEEN_ATTEMPTS)} or later. If the rider never came, report a problem on your order page.`,
+        now
+      );
     } else {
-      const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, "0");
-      db.prepare(`UPDATE orders SET return_code = ?, delivery_code_attempts = 0 WHERE id = ?`).run(code, o.id);
       setStatus(
         db,
         o.id,
-        "returning",
-        `Delivery attempt ${n} of ${MAX_DELIVERY_ATTEMPTS} failed: ${input.note.trim()} (photo taken, ${where}). The item is going back to the seller at the winner's cost.`,
+        "shipped",
+        `Delivery attempt ${count} of ${MAX_DELIVERY_ATTEMPTS} failed: ${input.note.trim()} (photo and location recorded). Bidwell is reviewing the attempts before the item goes back to the seller.`,
+        now
+      );
+      notify(
+        db,
+        o.buyer_id,
+        `Bidwell: delivery of order #${o.id} failed ${MAX_DELIVERY_ATTEMPTS} times. Bidwell is checking the attempts before returning it to the seller. If the rider never came, report a problem now.`,
         now
       );
     }
   });
-  return n;
+  return count;
+}
+
+/**
+ * An admin reviews the failed attempts. Approving sends the item back to the seller at the
+ * winner's cost; rejecting throws out the latest attempt so the partner must try again.
+ * The caller must check the user is an admin.
+ */
+export function reviewFailedAttempts(db: DatabaseSync, orderId: number, approve: boolean, note: string, now = Date.now()) {
+  const o = requireOrder(db, orderId);
+  if (!awaitingReturnReview(db, o)) throw new AuctionError("This order isn't waiting for a failed-delivery review.");
+  if (!approve && note.trim().length < 5) throw new AuctionError("Say why the attempt doesn't count.");
+  tx(db, () => {
+    if (approve) {
+      earnAttempts(db, o.id, now);
+      startReturn(db, o, "failed_delivery", now, `Bidwell checked the ${MAX_DELIVERY_ATTEMPTS} failed attempts. The item is going back to the seller at the winner's cost.`);
+    } else {
+      const last = validAttempts(db, o.id).at(-1)!;
+      db.prepare(`UPDATE delivery_attempts SET voided = 1 WHERE id = ?`).run(last.id);
+      setStatus(db, o.id, "shipped", `Bidwell didn't accept attempt ${last.attempt_no}: ${note.trim()}. The partner must try again.`, now);
+    }
+  });
+}
+
+/**
+ * Sends an order back to the seller: after failed deliveries, or after a reported problem where
+ * the winner is refunded once the item is back. The seller gets a return code for the partner.
+ * Call inside a transaction.
+ */
+export function startReturn(db: DatabaseSync, o: Order, kind: "failed_delivery" | "dispute", now: number, why: string, courierId?: number) {
+  const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, "0");
+  if (courierId != null) {
+    const partner = pickPartner(db, o, courierId, "Choose a delivery partner to collect the item.");
+    db.prepare(`UPDATE orders SET courier_id = ?, carrier = ? WHERE id = ?`).run(partner.id, partner.company ?? partner.name, o.id);
+  }
+  db.prepare(`UPDATE orders SET return_code = ?, return_kind = ?, delivery_code_attempts = 0 WHERE id = ?`).run(code, kind, o.id);
+  setStatus(db, o.id, "returning", why, now);
+  notify(db, o.seller_id, `Bidwell: order #${o.id} is coming back to you. Give the rider your return code (on the order page) only once the item is in your hands.`, now);
 }
 
 /**
  * The partner hands the item back to the seller, proven by the seller's return code or
- * signature. The caller (escrow) then refunds the winner what is left after the fee and
- * delivery costs.
+ * signature. The caller (escrow) then refunds the winner: what's left after fees for a failed
+ * delivery, or everything after an upheld problem report.
  */
 export function confirmReturnToSeller(db: DatabaseSync, orderId: number, courierId: number, proof: DeliveryProof, now = Date.now()) {
   const o = requireOrder(db, orderId);
@@ -627,6 +902,7 @@ export function confirmReturnToSeller(db: DatabaseSync, orderId: number, courier
   }
   tx(db, () => {
     db.prepare(`UPDATE orders SET returned_at = ? WHERE id = ?`).run(now, o.id);
+    earnReturn(db, o, now);
     setStatus(db, o.id, "returned", `${o.carrier} returned the item to ${proof.recipientName.trim()} (${proof.method === "code" ? "seller's return code" : "signature"}).`, now);
   });
 }
@@ -637,11 +913,28 @@ export function deliveriesForPartner(db: DatabaseSync, courierId: number): Order
     .all(courierId) as Order[];
 }
 
-/** Starts the dispute window once delivery is confirmed. */
+/**
+ * Starts the check period once delivery is confirmed. It counts daytime hours only and is longer
+ * for electronics (see rules.ts). The winner is texted now and an hour before the money is released.
+ */
 export function confirmDelivery(db: DatabaseSync, o: Order, now: number, why: string) {
-  const releaseAt = now + disputeWindowMs();
-  db.prepare(`UPDATE orders SET delivered_at = ?, release_at = ? WHERE id = ?`).run(now, releaseAt, o.id);
-  setStatus(db, o.id, "delivered", `${why} Funds release to the seller in ${hoursText(disputeWindowMs() / 3_600_000)} unless a problem is reported.`, now);
+  const releaseAt = releaseTimeFor(now, o.auction_category);
+  db.prepare(`UPDATE orders SET delivered_at = COALESCE(delivered_at, ?), release_at = ? WHERE id = ?`).run(now, releaseAt, o.id);
+  earnDelivery(db, o, now);
+  const when = new Date(releaseAt).toUTCString().slice(0, 22) + " GMT";
+  setStatus(db, o.id, "delivered", `${why} Funds release to the seller at ${when} unless a problem is reported.`, now);
+  notify(
+    db,
+    o.buyer_id,
+    `Bidwell: order #${o.id} was delivered. Check "${o.auction_title}" now. The seller is paid at ${when} unless you report a problem. Never accept just because the rider asks.`,
+    now
+  );
+  notify(db, o.buyer_id, `Bidwell reminder: the seller is paid in 1 hour for order #${o.id}. Report any problem on your order page now.`, now, releaseAt - 3_600_000);
+}
+
+/** Cancels the 1-hour reminder once the order no longer needs it. */
+export function cancelReleaseReminder(db: DatabaseSync, o: Pick<Order, "buyer_id">, now = Date.now()) {
+  cancelScheduled(db, o.buyer_id, "Bidwell reminder: the seller is paid in 1 hour", now);
 }
 
 /* -------------------------------- Payments -------------------------------- */
@@ -655,6 +948,7 @@ export type Payment = {
   currency: string;
   status: "pending" | "success" | "failed";
   provider_ref: string | null;
+  mismatch: number;
   created_at: number;
   updated_at: number;
 };
@@ -699,13 +993,30 @@ export function applyPaymentResult(
     const p = getPayment(db, reference);
     if (!p) throw new AuctionError("Unknown payment reference.");
     if (p.status === "success") return { orderId: p.order_id, outcome: "already_paid" as const };
+    if (p.mismatch) return { orderId: p.order_id, outcome: "mismatch" as const };
     if (result.status === "pending") return { orderId: p.order_id, outcome: "pending" as const };
     if (result.status === "failed") {
       db.prepare(`UPDATE payments SET status = 'failed', updated_at = ? WHERE id = ?`).run(now, p.id);
       return { orderId: p.order_id, outcome: "failed" as const };
     }
-    if (result.amountCents !== p.amount_cents || result.currency.toUpperCase() !== p.currency.toUpperCase()) {
-      db.prepare(`UPDATE payments SET status = 'failed', updated_at = ? WHERE id = ?`).run(now, p.id);
+    const order = getOrder(db, p.order_id)!;
+    // Money arrived, but for a checkout that was cancelled (the address changed), for the wrong
+    // amount, or after the order moved on. Don't count it; flag it so Bidwell gives it back.
+    const stale = p.status === "failed" || order.status !== "awaiting_payment";
+    const wrongAmount =
+      result.amountCents !== p.amount_cents || result.amountCents !== order.total_cents || result.currency.toUpperCase() !== p.currency.toUpperCase();
+    if (stale || wrongAmount) {
+      db.prepare(`UPDATE payments SET status = 'failed', mismatch = 1, provider_ref = ?, updated_at = ? WHERE id = ?`).run(
+        result.providerRef ?? null,
+        now,
+        p.id
+      );
+      db.prepare(`INSERT INTO order_events (order_id, status, note, created_at) VALUES (?, ?, ?, ?)`).run(
+        p.order_id,
+        order.status,
+        `A payment of ${formatMoney(result.amountCents)} (ref ${p.reference}) didn't match this order${stale ? " because that checkout had been cancelled" : ""}. Bidwell will give it back.`,
+        now
+      );
       return { orderId: p.order_id, outcome: "mismatch" as const };
     }
     db.prepare(`UPDATE payments SET status = 'success', provider_ref = ?, updated_at = ? WHERE id = ?`).run(
@@ -713,9 +1024,9 @@ export function applyPaymentResult(
       now,
       p.id
     );
-    const o = getOrder(db, p.order_id)!;
+    const o = order;
     if (o.status === "awaiting_payment") {
-      db.prepare(`UPDATE orders SET escrow_status = 'held' WHERE id = ?`).run(o.id);
+      markOrderPaid(db, o, now);
       setStatus(
         db,
         o.id,

@@ -8,7 +8,8 @@ import {
   createPayment,
   getOrderForAuction,
   addDeliveryPartner,
-  markShipped,
+  markReadyForCollection,
+  assignCourier,
   placeBid,
   setShippingAddress,
 } from "../src/lib/auctions.ts";
@@ -25,7 +26,8 @@ const user = (email: string, name: string) => {
 const seller = user("seller@example.com", "Ama Seller");
 const buyer = user("buyer@example.com", "Kofi Buyer");
 const other = user("bidder@example.com", "Esi Bidder");
-user("admin@example.com", "Bidwell Admin"); // add admin@example.com to ADMIN_EMAILS
+const admin = user("admin@example.com", "Bidwell Admin"); // add admin@example.com to ADMIN_EMAILS
+markVerifiedForTesting(db, admin.id, "+233241000009"); // admins need a confirmed email and phone
 const rider = user("rider@example.com", "Kwame Rider");
 addDeliveryPartner(db, "rider@example.com", "Speedaf Express");
 user("new@example.com", "Yaw New"); // not verified, to try the phone and ID steps
@@ -75,7 +77,8 @@ ended.forEach(([title, category, start, description], i) => {
   if (i === 1) {
     const p = createPayment(db, o.id, buyer.id, "demo", process.env.NEXT_PUBLIC_CURRENCY ?? "GHS");
     applyPaymentResult(db, p.reference, { status: "success", amountCents: p.amount_cents, currency: p.currency }, "demo checkout");
-    markShipped(db, o.id, seller.id, rider.id, "GH4471902");
+    markReadyForCollection(db, o.id, seller.id);
+    assignCourier(db, o.id, rider.id, "GH4471902");
   }
 });
 

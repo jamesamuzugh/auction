@@ -10,8 +10,10 @@ import { distanceBand, quoteDelivery, setDeliveryRate } from "../src/lib/deliver
 import { normalizePhone } from "../src/lib/sms.ts";
 import {
   assertVerified,
+  confirmEmailToken,
   confirmPhoneCode,
   reviewIdCheck,
+  startEmailCheck,
   startPhoneCheck,
   submitIdCheck,
   verificationFor,
@@ -90,6 +92,8 @@ test("ID check: phone first, admin decides, one account per ID, bidding needs bo
   const admin = registerUser(db, "admin@example.com", "Admin", "password123");
   const id = { docType: "ghana_card", docNumber: "GHA-123456789-0", fullName: "Ama Owusu", dateOfBirth: "1990-04-01", frontPath: "f.jpg", backPath: "b.jpg", selfiePath: "s.jpg" };
 
+  assert.throws(() => assertVerified(db, a.id, "bid"), /confirm your email address/);
+  confirmEmailToken(db, startEmailCheck(db, a.id).token);
   assert.throws(() => assertVerified(db, a.id, "bid"), /confirm your phone number/);
   assert.throws(() => submitIdCheck(db, a.id, id), /phone number first/);
   const { code } = startPhoneCheck(db, a.id, "0241234567");
@@ -111,4 +115,26 @@ test("ID check: phone first, admin decides, one account per ID, bidding needs bo
   const c = startPhoneCheck(db, b.id, "0201112222");
   confirmPhoneCode(db, b.id, c.code);
   assert.throws(() => submitIdCheck(db, b.id, { ...id, docNumber: "gha-123456789-0" }), /already linked to another/);
+});
+
+test("email: a link confirms the address once, expires, and needs the same address", () => {
+  const db = fresh();
+  const a = registerUser(db, "e@example.com", "Efua Mensah", "password123");
+  assert.equal(verificationFor(db, a.id).emailVerified, false);
+  const now = Date.now();
+  const first = startEmailCheck(db, a.id, now);
+  assert.throws(() => startEmailCheck(db, a.id, now + 1000), /Wait a minute/);
+  // An expired link doesn't work, a fresh one does, and only once.
+  assert.deepEqual(confirmEmailToken(db, first.token, now + 25 * 3_600_000), { ok: false, error: "That link has expired. Ask for a new one on the Verify page." });
+  const second = startEmailCheck(db, a.id, now + 120_000);
+  assert.equal(confirmEmailToken(db, "nonsense-token-that-is-long", now).ok, false);
+  assert.equal(confirmEmailToken(db, second.token, now + 130_000).ok, true);
+  assert.equal(verificationFor(db, a.id).emailVerified, true);
+  assert.equal(confirmEmailToken(db, second.token, now + 140_000).ok, false);
+  assert.throws(() => startEmailCheck(db, a.id), /already confirmed/);
+  // A link sent before the address changed doesn't confirm the new address.
+  const b = registerUser(db, "f@example.com", "Fiifi Asante", "password123");
+  const link = startEmailCheck(db, b.id, now);
+  db.prepare(`UPDATE users SET email = 'g@example.com' WHERE id = ?`).run(b.id);
+  assert.equal(confirmEmailToken(db, link.token, now + 1000).ok, false);
 });

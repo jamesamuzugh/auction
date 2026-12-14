@@ -12,8 +12,8 @@ export function proofDir() {
 
 const TYPES: Record<string, string> = { "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/heic": ".heic" };
 
-export async function saveProofPhoto(file: FormDataEntryValue | null): Promise<string> {
-  if (!(file instanceof File) || file.size === 0) throw new AuctionError("Take a photo at the address as proof of the visit.");
+export async function saveProofPhoto(file: FormDataEntryValue | null, missing = "Take a photo at the address as proof of the visit."): Promise<string> {
+  if (!(file instanceof File) || file.size === 0) throw new AuctionError(missing);
   const ext = TYPES[file.type];
   if (!ext) throw new AuctionError("The photo must be JPG, PNG, WebP or HEIC.");
   if (file.size > 8 * 1024 * 1024) throw new AuctionError("The photo must be 8 MB or smaller.");
@@ -55,3 +55,12 @@ export const IMAGE_CONTENT_TYPES: Record<string, string> = {
   ".webp": "image/webp",
   ".gif": "image/gif",
 };
+
+/** Saves up to `max` optional photos from a form field. Empty file inputs are skipped. */
+export async function saveOptionalPhotos(files: FormDataEntryValue[], max: number): Promise<string[]> {
+  const real = files.filter((f): f is File => f instanceof File && f.size > 0);
+  if (real.length > max) throw new AuctionError(`Add at most ${max} photos.`);
+  const out: string[] = [];
+  for (const f of real) out.push(await saveProofPhoto(f));
+  return out;
+}

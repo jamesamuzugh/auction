@@ -2,12 +2,11 @@ import Link from "next/link";
 import { db, moveMoney, requireUser } from "@/lib/server.ts";
 import { CURRENCY, formatMoney } from "@/lib/money.ts";
 import { dateTime } from "@/lib/format.ts";
-import { feePercent, getPayoutAccount, heldForSeller, payoutsForSeller } from "@/lib/escrow.ts";
+import { chargesOwed, feePercent, getPayoutAccount, heldForSeller, payoutsForSeller } from "@/lib/escrow.ts";
 import { payoutProvider } from "@/lib/payments/index.ts";
 import { demo } from "@/lib/payments/demo.ts";
 import PayoutForm from "@/components/PayoutForm.tsx";
 import Countdown from "@/components/Countdown.tsx";
-import { disputeWindowHours, hoursText } from "@/lib/rules.ts";
 
 export const dynamic = "force-dynamic";
 
@@ -48,10 +47,16 @@ export default async function Payouts() {
         <h1 style={{ marginTop: 8 }}>Payouts</h1>
         <p className="muted" style={{ margin: 0 }}>
           Bidwell holds each buyer&apos;s payment until our delivery partner confirms delivery. We pay you as soon as the buyer
-          accepts the item, or {hoursText(disputeWindowHours())} after delivery if no problem is reported, less our {fee}% fee (on
-          the total the winner paid) and the delivery fee. <Link href="/how-it-works#payouts">How payouts work</Link>
+          accepts the item, or when the check period after delivery ends with no problem reported, less our {fee}% fee (on
+          the winning bid) and the delivery fee. After you change your payout details, payouts wait a day for your safety. <Link href="/how-it-works#payouts">How payouts work</Link>
         </p>
       </div>
+      {chargesOwed(d, me.id) > 0 && (
+        <div className="msg err">
+          You owe Bidwell {formatMoney(chargesOwed(d, me.id))} for return trips on items found not as described. It comes out of your
+          next payouts. <Link href="/how-it-works#problems">Why</Link>
+        </div>
+      )}
 
       <div className="stats">
         <div className="card"><span className="small muted">Held for you now</span><span className="v">{formatMoney(heldTotal)}</span></div>
