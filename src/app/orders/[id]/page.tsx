@@ -28,6 +28,7 @@ import {
   ShipForm,
 } from "@/components/OrderForms.tsx";
 import Countdown from "@/components/Countdown.tsx";
+import { disputeWindowHours, hoursText } from "@/lib/rules.ts";
 
 export const dynamic = "force-dynamic";
 
@@ -121,14 +122,16 @@ export default async function OrderPage({
             </p>
           ) : isBuyer ? (
             <p>
-              The seller doesn&apos;t get your money until our delivery partner confirms delivery. You then have 6 hours to check the
-              item and accept it or report a problem.
+              The seller doesn&apos;t get your money until our delivery partner confirms delivery. You then have{" "}
+              {hoursText(disputeWindowHours())} to check the item and accept it or report a problem.{" "}
+              <Link href="/how-it-works#escrow">How escrow works</Link>
             </p>
           ) : (
             <p>
               You&apos;ll be paid {formatMoney(split.seller)} (after the {formatMoney(split.fee)} Bidwell fee and{" "}
               {formatMoney(split.delivery)} delivery) once the delivery partner confirms delivery and the winner
-              accepts the item, or 6 hours after delivery if they don&apos;t report a problem.
+              accepts the item, or {hoursText(disputeWindowHours())} after delivery if they don&apos;t report a problem.{" "}
+              <Link href="/how-it-works#payouts">How payouts work</Link>
             </p>
           )}
         </div>

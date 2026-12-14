@@ -34,7 +34,7 @@ export const ORDER_LABEL: Record<string, string> = {
   awaiting_payment: "Awaiting payment",
   paid: "Paid, preparing to ship",
   shipped: "Shipped",
-  delivered: "Delivered, in the 6-hour check period",
+  delivered: "Delivered, in the check period",
   returning: "Delivery failed, returning to seller",
   returned: "Returned to seller",
   disputed: "Problem reported, under review",

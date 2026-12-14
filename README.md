@@ -6,6 +6,10 @@ highest bidder wins, adds a shipping address and pays **Bidwell** through **Pays
 holds the money in **escrow** while the seller ships, and only pays the seller once the buyer
 confirms delivery and **6 hours pass without a reported problem**.
 
+Users can read how all of this works on **`/how-it-works`**, linked from the top menu and footer.
+Any change to how the site behaves must update that page in the same PR, and its figures come from
+`src/lib/rules.ts`. See [CLAUDE.md](CLAUDE.md).
+
 ## Verification
 
 Everyone confirms a phone number (6-digit SMS code: 10 minutes to use it, 5 tries, at most 5 texts an
