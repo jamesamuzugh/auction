@@ -6,11 +6,13 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "seed": "NEXT_PUBLIC_CURRENCY=${NEXT_PUBLIC_CURRENCY:-GHS} node --no-warnings --experimental-strip-types scripts/seed.ts",
-    "test": "node --no-warnings --experimental-strip-types --test tests/*.test.ts"
+    "seed": "NEXT_PUBLIC_CURRENCY=${NEXT_PUBLIC_CURRENCY:-GHS} tsx scripts/seed.ts",
+    "test": "tsx --test tests/*.test.ts",
+    "package:cpanel": "bash scripts/package-cpanel.sh"
   },
   "dependencies": {
     "next": "^15.5.29",
+    "node-sqlite3-wasm": "^0.8.62",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "server-only": "^0.0.1"
@@ -19,7 +21,11 @@
     "@types/node": "^26.6.6",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
+    "tsx": "^4.23.16",
     "typescript": "5.9"
   },
-  "type": "module"
+  "type": "module",
+  "engines": {
+    "node": ">=20.9"
+  }
 }

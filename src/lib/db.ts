@@ -1,6 +1,6 @@
-import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import path from "node:path";
+import { createRequire } from "node:module";
 
 const SCHEMA = `
 PRAGMA journal_mode = WAL;
@@ -243,10 +243,115 @@ CREATE TABLE IF NOT EXISTS order_events (
 );
 `;
 
+/** A SQLite connection: just the calls the app uses, so it can run on more than one driver. */
+export interface Statement {
+  run(...params: SQLValue[]): { changes: number | bigint; lastInsertRowid: number | bigint };
+  get(...params: SQLValue[]): Record<string, unknown> | undefined;
+  all(...params: SQLValue[]): Record<string, unknown>[];
+}
+export interface DatabaseSync {
+  exec(sql: string): void;
+  prepare(sql: string): Statement;
+}
+type SQLValue = number | bigint | string | null | Uint8Array;
+
+/**
+ * Picks the SQLite driver. Node 22.5+ (a VPS, local development) uses the built-in node:sqlite.
+ * Older Node, like the Node 20 that cPanel shared hosting offers, uses node-sqlite3-wasm: SQLite
+ * compiled to WebAssembly, so there is no native binary that has to match the server's system
+ * libraries. SQLITE_DRIVER=wasm forces the WebAssembly driver (handy for testing it).
+ */
+function openDatabase(file: string): DatabaseSync {
+  if (process.env.SQLITE_DRIVER !== "wasm") {
+    let builtin: typeof import("node:sqlite") | undefined;
+    try {
+      builtin = process.getBuiltinModule?.("node:sqlite") as typeof import("node:sqlite") | undefined;
+    } catch {
+      builtin = undefined;
+    }
+    if (builtin?.DatabaseSync) return plainRows(new builtin.DatabaseSync(file) as unknown as DatabaseSync);
+  }
+  return openWasm(file);
+}
+
+/**
+ * node:sqlite returns rows with a null prototype, which React refuses to pass to client
+ * components. Copy them into plain objects once, here, so callers never have to think about it.
+ */
+function plainRows(db: DatabaseSync): DatabaseSync {
+  const prepare = db.prepare.bind(db);
+  return {
+    exec: (sql) => db.exec(sql),
+    prepare(sql) {
+      const st = prepare(sql);
+      return {
+        run: (...p) => st.run(...p),
+        get: (...p) => {
+          const r = st.get(...p);
+          return r ? { ...r } : undefined;
+        },
+        all: (...p) => st.all(...p).map((r) => ({ ...r })),
+      };
+    },
+  };
+}
+
+function openWasm(file: string): DatabaseSync {
+  // Loaded only when needed, so Node 22+ never touches it.
+  const req = createRequire(import.meta.url);
+  const { Database } = req("node-sqlite3-wasm") as typeof import("node-sqlite3-wasm");
+  if (file !== ":memory:") clearStaleLock(file);
+  const db = new Database(file);
+  // This driver has no shared memory, so no WAL: use a rollback journal instead.
+  db.exec("PRAGMA journal_mode = DELETE;");
+  // Its statements must be freed by hand. The app uses a fixed set of SQL strings, so prepare
+  // each once and keep it, which is also faster.
+  const statements = new Map<string, ReturnType<typeof db.prepare>>();
+  const stmt = (sql: string) => {
+    let st = statements.get(sql);
+    if (!st) statements.set(sql, (st = db.prepare(sql)));
+    return st;
+  };
+  const args = (p: SQLValue[]) => (p.length ? p : undefined);
+  return {
+    exec: (sql) => db.exec(sql),
+    prepare(sql) {
+      const st = stmt(sql);
+      return {
+        run: (...p) => st.run(args(p)),
+        get: (...p) => (st.get(args(p)) ?? undefined) as Record<string, unknown> | undefined,
+        all: (...p) => st.all(args(p)) as Record<string, unknown>[],
+      };
+    },
+  };
+}
+
+/**
+ * The WebAssembly driver locks the database by creating "<file>.lock". If the process is killed
+ * mid-write that folder stays behind and every later write would wait forever. Writes take
+ * milliseconds, so a lock older than a minute is left over from a crash.
+ */
+function clearStaleLock(file: string) {
+  const lock = `${file}.lock`;
+  try {
+    if (Date.now() - fs.statSync(lock).mtimeMs > 60_000) fs.rmSync(lock, { recursive: true, force: true });
+  } catch {
+    // No lock: nothing to do.
+  }
+}
+
 const cache = new Map<string, DatabaseSync>();
 
+/**
+ * Where everything the site writes lives: the database, listing photos, ID checks and delivery
+ * proofs. Point DATA_DIR outside the app folder in production so a redeploy never touches it.
+ */
+export function dataDir(): string {
+  return process.env.DATA_DIR ?? path.join(process.cwd(), "data");
+}
+
 export function dbPath(): string {
-  return process.env.DATABASE_PATH ?? path.join(process.cwd(), "data", "auction.db");
+  return process.env.DATABASE_PATH ?? path.join(dataDir(), "auction.db");
 }
 
 /** Opens (and migrates) the SQLite database. One connection per file per process. */
@@ -254,10 +359,9 @@ export function getDb(file: string = dbPath()): DatabaseSync {
   let db = cache.get(file);
   if (!db) {
     if (file !== ":memory:") fs.mkdirSync(path.dirname(file), { recursive: true });
-    db = new DatabaseSync(file);
+    db = openDatabase(file);
     db.exec(SCHEMA);
     migrate(db);
-    plainRows(db);
     cache.set(file, db);
   }
   return db;
@@ -279,25 +383,6 @@ function migrate(db: DatabaseSync) {
     if (!cols.some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
   }
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS users_verified_phone ON users(phone) WHERE phone_verified_at IS NOT NULL`);
-}
-
-/**
- * node:sqlite returns rows with a null prototype, which React refuses to pass to client
- * components. Copy them into plain objects once, here, so callers never have to think about it.
- */
-function plainRows(db: DatabaseSync) {
-  const prepare = db.prepare.bind(db);
-  db.prepare = (sql: string) => {
-    const st = prepare(sql);
-    const get = st.get.bind(st);
-    const all = st.all.bind(st);
-    st.get = ((...a: Parameters<typeof get>) => {
-      const r = get(...a);
-      return r ? { ...r } : r;
-    }) as typeof st.get;
-    st.all = ((...a: Parameters<typeof all>) => all(...a).map((r) => ({ ...r }))) as typeof st.all;
-    return st;
-  };
 }
 
 /** Runs fn inside an IMMEDIATE transaction so concurrent bids serialize on the write lock. */

@@ -22,7 +22,7 @@ import { BANDS, SIZES } from "../src/lib/places.ts";
 const HOUR = 3_600_000;
 
 /** Every size and distance costs the same in these tests. */
-function flatDelivery(db: import("node:sqlite").DatabaseSync, cents: number) {
+function flatDelivery(db: import("../src/lib/db.ts").DatabaseSync, cents: number) {
   for (const s of SIZES) for (const b of BANDS) setDeliveryRate(db, s.value, b.value, cents);
 }
 

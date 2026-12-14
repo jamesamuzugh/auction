@@ -32,7 +32,7 @@ import {
   setShippingAddress,
 } from "@/lib/auctions.ts";
 import { getProvider } from "@/lib/payments/index.ts";
-import { saveKycPhoto, saveProofPhoto } from "@/lib/proofs.ts";
+import { saveKycPhoto, saveProofPhoto, uploadDir } from "@/lib/proofs.ts";
 import { setDeliveryRate } from "@/lib/delivery.ts";
 import { BANDS, GHANA_REGIONS, SIZES, type DistanceBand, type ItemSize } from "@/lib/places.ts";
 import { smsProvider } from "@/lib/sms.ts";
@@ -141,10 +141,10 @@ export async function createAuctionAction(_: FormState, f: FormData): Promise<Fo
       if (!ext) throw new AuctionError("Photos must be JPG, PNG, WebP or GIF.");
       if (file.size > MAX_IMAGE) throw new AuctionError("Photos must be 5 MB or smaller.");
       const name = `${crypto.randomUUID()}${ext}`;
-      const dir = path.join(process.cwd(), "public", "uploads");
+      const dir = uploadDir();
       await fs.mkdir(dir, { recursive: true });
       await fs.writeFile(path.join(dir, name), Buffer.from(await file.arrayBuffer()));
-      imagePath = `/uploads/${name}`;
+      imagePath = `/media/${name}`;
     }
 
     id = createAuction(getDb(), {

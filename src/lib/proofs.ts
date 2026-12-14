@@ -3,10 +3,11 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
 import { AuctionError } from "./auctions.ts";
+import { dataDir } from "./db.ts";
 
 /** Delivery-attempt photos are private evidence, so they live outside public/ and are served after a permission check. */
 export function proofDir() {
-  return process.env.PROOF_DIR ?? path.join(process.cwd(), "data", "proofs");
+  return process.env.PROOF_DIR ?? path.join(dataDir(), "proofs");
 }
 
 const TYPES: Record<string, string> = { "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/heic": ".heic" };
@@ -24,7 +25,7 @@ export async function saveProofPhoto(file: FormDataEntryValue | null): Promise<s
 
 /** ID documents and selfies. Kept apart from delivery photos and shown only to the member and admins. */
 export function kycDir() {
-  return process.env.KYC_DIR ?? path.join(process.cwd(), "data", "kyc");
+  return process.env.KYC_DIR ?? path.join(dataDir(), "kyc");
 }
 
 export async function saveKycPhoto(file: FormDataEntryValue | null, what: string): Promise<string> {
@@ -42,3 +43,15 @@ export function proofContentType(name: string) {
   const ext = path.extname(name).toLowerCase();
   return Object.entries(TYPES).find(([, e]) => e === ext)?.[0] ?? "application/octet-stream";
 }
+
+/** Listing photos. Public, but kept with the rest of the data so a redeploy doesn't lose them. Served by /media/[file]. */
+export function uploadDir() {
+  return process.env.UPLOAD_DIR ?? path.join(dataDir(), "uploads");
+}
+
+export const IMAGE_CONTENT_TYPES: Record<string, string> = {
+  ".jpg": "image/jpeg",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+};

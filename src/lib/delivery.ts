@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "./db.ts";
 import { BANDS, SIZES, type DistanceBand, type ItemSize } from "./places.ts";
 
 /**
