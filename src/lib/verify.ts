@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import { tx } from "./db.ts";
 import { AuctionError } from "./auctions.ts";
 import { normalizePhone } from "./sms.ts";
+import { MIN_AGE } from "./rules.ts";
 
 /**
  * Verification for buyers and sellers, in two steps:
@@ -135,7 +136,7 @@ export function validateIdDetails(db: DatabaseSync, userId: number, d: Pick<IdSu
   if (d.fullName.trim().length < 3) throw new AuctionError("Enter your full name as it appears on the ID.");
   const dob = Date.parse(d.dateOfBirth);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(d.dateOfBirth) || Number.isNaN(dob)) throw new AuctionError("Enter your date of birth.");
-  if (now - dob < 18 * 365.25 * 86_400_000) throw new AuctionError("You must be 18 or older to buy or sell on Bidwell.");
+  if (now - dob < MIN_AGE * 365.25 * 86_400_000) throw new AuctionError(`You must be ${MIN_AGE} or older to buy or sell on Bidwell.`);
   const v = verificationFor(db, userId);
   if (!v.phoneVerified) throw new AuctionError("Confirm your phone number first.");
   if (v.idStatus === "pending") throw new AuctionError("Your ID is already being checked.");

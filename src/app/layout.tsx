@@ -31,6 +31,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
             <nav className="main">
               <Link href="/">Browse</Link>
               <Link href="/sell">Sell an item</Link>
+              <Link href="/how-it-works">How it works</Link>
               {user ? (
                 <>
                   {user.role === "courier" && <Link href="/deliveries">Deliveries</Link>}
@@ -59,7 +60,9 @@ export default async function RootLayout({ children }: { children: React.ReactNo
               <span>🪪 Every member is ID-checked</span>
               <span>🛵 Delivered by Bidwell partners</span>
             </div>
-            <span>© {new Date().getFullYear()} Bidwell</span>
+            <span>
+              <Link href="/how-it-works">How it works</Link> · © {new Date().getFullYear()} Bidwell
+            </span>
           </div>
         </footer>
       </body>

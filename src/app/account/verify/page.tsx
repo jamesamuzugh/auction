@@ -31,7 +31,8 @@ export default async function Verify({ searchParams }: { searchParams: Promise<{
         <h1 style={{ marginBottom: 6 }}>Verify your account</h1>
         <p className="muted" style={{ margin: 0 }}>
           Everyone who buys or sells on Bidwell confirms their phone number and has their ID checked once. It keeps out fake bids and
-          fake sellers, and means a delivery partner always knows who they&apos;re handing a parcel to.
+          fake sellers, and means a delivery partner always knows who they&apos;re handing a parcel to.{" "}
+          <Link href="/how-it-works#verify">Why we verify</Link>
         </p>
       </div>
 

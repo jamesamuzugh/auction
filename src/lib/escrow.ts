@@ -13,14 +13,10 @@ import { tx } from "./db.ts";
 import { AuctionError, getOrder, requireOrder, setStatus, type Order, type OrderStatus } from "./auctions.ts";
 import { formatMoney } from "./money.ts";
 import type { PaymentProvider } from "./payments/types.ts";
+import { disputeWindowHours, disputeWindowMs, feePercent, hoursText, MAX_DELIVERY_ATTEMPTS } from "./rules.ts";
 
-const HOUR = 3_600_000;
 
-/** Bidwell's cut, in percent of the total the winner pays (winning bid + delivery). */
-export function feePercent(): number {
-  const n = Number(process.env.PLATFORM_FEE_PERCENT ?? 5);
-  return Number.isFinite(n) && n >= 0 && n < 100 ? n : 0;
-}
+export { feePercent } from "./rules.ts";
 
 export function feeFor(amountCents: number): number {
   return Math.round((amountCents * feePercent()) / 100);
@@ -203,7 +199,7 @@ export function resolveDispute(
       if (d.prev_status === "delivered") {
         // Give the buyer a fresh window, since their earlier one was interrupted.
         db.prepare(`UPDATE orders SET escrow_status = 'held', release_at = ? WHERE id = ?`).run(
-          now + Number(process.env.DISPUTE_WINDOW_HOURS ?? 6) * HOUR,
+          now + disputeWindowMs(),
           o.id
         );
       } else {
@@ -294,7 +290,7 @@ export function settleReturnedOrder(db: DatabaseSync, orderId: number, now = Dat
       db,
       o,
       now,
-      `Delivery failed 3 times. From the ${formatMoney(s.total)} paid, Bidwell keeps the ${formatMoney(s.fee)} fee and ${formatMoney(s.delivery + s.returnFee)} for delivery and return.`,
+      `Delivery failed ${MAX_DELIVERY_ATTEMPTS} times. From the ${formatMoney(s.total)} paid, Bidwell keeps the ${formatMoney(s.fee)} fee and ${formatMoney(s.delivery + s.returnFee)} for delivery and return.`,
       s.refund
     )
   );
@@ -308,7 +304,7 @@ function currencyOf(db: DatabaseSync, o: Order): string {
 }
 
 /**
- * Releases delivered orders whose 6-hour window passed with no acceptance and no report.
+ * Releases delivered orders whose problem-reporting window passed with no acceptance and no report.
  * Safe to run as often as you like (it runs on page loads and from the cron endpoint).
  */
 export function runEscrowTimers(db: DatabaseSync, now = Date.now()): { released: number } {
@@ -319,7 +315,7 @@ export function runEscrowTimers(db: DatabaseSync, now = Date.now()): { released:
     tx(db, () => {
       const o = getOrder(db, id);
       if (o?.status === "delivered" && o.escrow_status === "held")
-        release(db, o, now, "No problem was reported within 6 hours of delivery.");
+        release(db, o, now, `No problem was reported within ${hoursText(disputeWindowHours())} of delivery.`);
     });
   }
   // Items handed back to the seller after failed deliveries: refund the winner what's left.

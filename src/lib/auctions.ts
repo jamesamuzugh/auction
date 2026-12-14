@@ -4,6 +4,9 @@ import { tx } from "./db.ts";
 import { formatMoney } from "./money.ts";
 import { quoteDelivery } from "./delivery.ts";
 import { SIZES } from "./places.ts";
+import { disputeWindowMs, hoursText, MAX_AUCTION_DAYS, MAX_CODE_ATTEMPTS, MAX_DELIVERY_ATTEMPTS } from "./rules.ts";
+
+export { MAX_CODE_ATTEMPTS, MAX_DELIVERY_ATTEMPTS } from "./rules.ts";
 
 export { formatMoney, parseMoney, CURRENCY } from "./money.ts";
 
@@ -150,7 +153,7 @@ export function createAuction(db: DatabaseSync, input: NewAuction, now = Date.no
   if (!Number.isInteger(input.minIncrementCents) || input.minIncrementCents <= 0)
     throw new AuctionError("Minimum increment must be more than zero.");
   if (input.endsAt <= now + 60_000) throw new AuctionError("The auction must stay open for at least a minute.");
-  if (input.endsAt > now + 90 * 86_400_000) throw new AuctionError("Auctions can run for at most 90 days.");
+  if (input.endsAt > now + MAX_AUCTION_DAYS * 86_400_000) throw new AuctionError(`Auctions can run for at most ${MAX_AUCTION_DAYS} days.`);
   const size = input.size ?? "medium";
   if (!SIZES.some((s) => s.value === size)) throw new AuctionError("Choose the item's size.");
 
@@ -485,11 +488,6 @@ export function markShipped(
   });
 }
 
-/** How long after delivery is confirmed the buyer can still report a problem before funds go to the seller. */
-export const DISPUTE_WINDOW_MS = Number(process.env.DISPUTE_WINDOW_HOURS ?? 6) * 3_600_000;
-
-/** Wrong code entries allowed before the partner must take a signature instead. */
-export const MAX_CODE_ATTEMPTS = 5;
 
 export type DeliveryProof =
   | { method: "code"; code: string; recipientName: string }
@@ -497,7 +495,7 @@ export type DeliveryProof =
 
 /**
  * The delivery partner confirms they handed the item over, proven by the winner's delivery code
- * or their signature. This starts the 6-hour window.
+ * or their signature. This starts the window for reporting a problem (see rules.ts).
  */
 export function confirmDeliveryByPartner(db: DatabaseSync, orderId: number, courierId: number, proof: DeliveryProof, now = Date.now()) {
   const o = requireOrder(db, orderId);
@@ -547,8 +545,6 @@ export function adminConfirmDelivery(db: DatabaseSync, orderId: number, note: st
   });
 }
 
-/** Failed attempts allowed before the item goes back to the seller. */
-export const MAX_DELIVERY_ATTEMPTS = 3;
 
 export type DeliveryAttempt = {
   id: number;
@@ -643,10 +639,9 @@ export function deliveriesForPartner(db: DatabaseSync, courierId: number): Order
 
 /** Starts the dispute window once delivery is confirmed. */
 export function confirmDelivery(db: DatabaseSync, o: Order, now: number, why: string) {
-  const releaseAt = now + DISPUTE_WINDOW_MS;
+  const releaseAt = now + disputeWindowMs();
   db.prepare(`UPDATE orders SET delivered_at = ?, release_at = ? WHERE id = ?`).run(now, releaseAt, o.id);
-  const hours = Math.round(DISPUTE_WINDOW_MS / 360_000) / 10;
-  setStatus(db, o.id, "delivered", `${why} Funds release to the seller in ${hours} hours unless a problem is reported.`, now);
+  setStatus(db, o.id, "delivered", `${why} Funds release to the seller in ${hoursText(disputeWindowMs() / 3_600_000)} unless a problem is reported.`, now);
 }
 
 /* -------------------------------- Payments -------------------------------- */

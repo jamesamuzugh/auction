@@ -432,3 +432,20 @@ address { font-style: normal; }
 main.container { padding-top: 34px; padding-bottom: 72px; }
 @media (max-width: 640px) { main.container { padding-top: 20px; } }
 .detail-info h2:first-child { margin-top: 4px; }
+
+/* How it works */
+.help { display: grid; gap: 18px; max-width: 860px; margin: 0 auto; }
+.help > *, .help .two > * { min-width: 0; }
+.help section[id] { scroll-margin-top: 84px; }
+.help .card h2 { margin-top: 0; }
+.help h3 { margin: 22px 0 6px; font-size: 17px; }
+.help p { margin: 0 0 10px; }
+@media (min-width: 641px) { .help .toc { flex-wrap: wrap; overflow: visible; } }
+.help .flow { margin: 0 0 10px; padding-left: 22px; display: grid; gap: 8px; }
+.help .flow ul { margin-top: 6px; padding-left: 20px; display: grid; gap: 4px; }
+.help .flow li::marker { color: var(--accent); font-weight: 800; }
+.help dl.qa { margin: 0; display: grid; gap: 4px; }
+.help dl.qa dt { font-weight: 800; margin-top: 10px; }
+.help dl.qa dt:first-child { margin-top: 0; }
+.help dl.qa dd { margin: 0; color: var(--muted); }
+@media (max-width: 640px) { .help section[id] { scroll-margin-top: 112px; } }
