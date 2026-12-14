@@ -75,8 +75,10 @@ region and another region. The table starts with placeholder prices; set real on
 
 ## Stack
 
-Next.js 15 (App Router, server actions) · React 19 · TypeScript · SQLite via Node's built-in
-`node:sqlite` (Node 22.5+; no native modules to compile).
+Next.js 15 (App Router, server actions) · React 19 · TypeScript · SQLite. Runs on Node 20 or newer
+with no native modules to compile: on Node 22.5+ it uses the built-in `node:sqlite`; on older Node
+(cPanel shared hosting tops out at Node 20) it uses `node-sqlite3-wasm`, SQLite compiled to
+WebAssembly. `SQLITE_DRIVER=wasm` forces the WebAssembly driver.
 
 ## Running it
 
@@ -87,10 +89,35 @@ npm run seed                    # optional demo data (password123 for all demo u
 npm run dev                     # http://localhost:3000
 ```
 
-Production: `npm run build && npm start`. The database lives in `data/auction.db` and uploaded
-photos in `public/uploads/`; both need persistent disk (a VPS, Railway, Render or Fly volume).
-Serverless hosts with read-only disks (e.g. Vercel) would need Postgres and object storage
-instead.
+Production: `npm run build && npm start`. Everything the site saves (the database, listing photos,
+ID checks, delivery proofs) goes in `DATA_DIR` (default `./data`), which needs persistent disk (a
+VPS, cPanel, Railway, Render or Fly volume). Serverless hosts with read-only disks (e.g. Vercel)
+would need Postgres and object storage instead.
+
+### cPanel shared hosting (Node.js app / Passenger)
+
+The build needs more memory than a shared plan allows, so build on your own machine (or in CI) and
+upload the result:
+
+```bash
+npm ci
+NEXT_PUBLIC_CURRENCY=GHS npm run package:cpanel   # -> dist/bidwell-cpanel.zip
+```
+
+1. In cPanel, **Setup Node.js App** → Create: Node 20, mode Production, application root e.g.
+   `bidwell`, URL your (sub)domain, startup file `server.js`. Don't run "NPM install"; the zip has
+   everything.
+2. Upload `bidwell-cpanel.zip` to the application root with File Manager and extract it.
+3. Add the variables from `.env.example` in the app's Environment variables, with
+   `DATA_DIR=/home/<user>/bidwell-data` (outside the app root and `public_html`), `APP_URL`,
+   `ADMIN_EMAILS` and a long random `CRON_SECRET`. Restart the app.
+4. Cron Jobs → every 5 minutes:
+   `curl -fsS -H "Authorization: Bearer <CRON_SECRET>" https://<your-site>/api/cron/escrow >/dev/null`
+5. To update: build a new zip, extract it over the old one, restart. `DATA_DIR` is untouched.
+
+Moving to a VPS later: copy `DATA_DIR` across, run the same zip (or `npm run build && npm start`)
+under Node 22+, which switches to the faster built-in SQLite automatically. The database file is
+ordinary SQLite either way.
 
 ### Paystack setup
 

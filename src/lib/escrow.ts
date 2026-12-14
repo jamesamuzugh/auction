@@ -7,7 +7,7 @@
  * Money only moves through the provider in processPayouts()/processRefunds(), which are safe to
  * run repeatedly. Everything else here is bookkeeping in one SQLite transaction.
  */
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "./db.ts";
 import crypto from "node:crypto";
 import { tx } from "./db.ts";
 import { AuctionError, getOrder, requireOrder, setStatus, type Order, type OrderStatus } from "./auctions.ts";

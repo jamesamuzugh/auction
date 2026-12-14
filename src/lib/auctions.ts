@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "./db.ts";
 import crypto from "node:crypto";
 import { tx } from "./db.ts";
 import { formatMoney } from "./money.ts";
