@@ -2,6 +2,7 @@ import Link from "next/link";
 import { db } from "@/lib/server.ts";
 import { CATEGORIES, listAuctions } from "@/lib/auctions.ts";
 import AuctionCard from "@/components/AuctionCard.tsx";
+import { categoryEmoji } from "@/lib/format.ts";
 
 export const dynamic = "force-dynamic";
 
@@ -11,10 +12,11 @@ export default async function Home({ searchParams }: { searchParams: SP }) {
   const sp = await searchParams;
   const view = sp.view === "ended" ? "ended" : "active";
   const sort = sp.sort === "newest" || sp.sort === "price" ? sp.sort : "ending";
+  const category = CATEGORIES.includes(sp.category ?? "") ? sp.category : undefined;
   const items = listAuctions(db(), {
     status: view,
     q: sp.q?.trim() || undefined,
-    category: CATEGORIES.includes(sp.category ?? "") ? sp.category : undefined,
+    category,
     sort,
   });
   const qs = (v: string) => {
@@ -26,23 +28,35 @@ export default async function Home({ searchParams }: { searchParams: SP }) {
     return s ? `/?${s}` : "/";
   };
 
+  const catHref = (c: string) => {
+    const p = new URLSearchParams();
+    if (sp.q) p.set("q", sp.q);
+    if (c) p.set("category", c);
+    if (sp.sort) p.set("sort", sp.sort);
+    if (view !== "active") p.set("view", view);
+    const s = p.toString();
+    return s ? `/?${s}` : "/";
+  };
+
   return (
     <>
       <section className="hero">
-        <h1>Great finds, second time around</h1>
-        <p className="muted" style={{ margin: 0 }}>
+        <h1>
+          Great finds, <span className="hl">second time</span> around
+        </h1>
+        <p className="muted">
           Bid on pre-loved items. When the timer runs out, the highest bid wins and the item ships to you.
         </p>
+        <div className="badges">
+          <span className="badge">🔒 Money held till it arrives</span>
+          <span className="badge">🪪 Verified buyers and sellers</span>
+          <span className="badge">🛵 Doorstep delivery</span>
+        </div>
       </section>
 
       <form className="filters" action="/">
         <input name="q" placeholder="Search items" defaultValue={sp.q} aria-label="Search" />
-        <select name="category" defaultValue={sp.category ?? ""} aria-label="Category">
-          <option value="">All categories</option>
-          {CATEGORIES.map((c) => (
-            <option key={c}>{c}</option>
-          ))}
-        </select>
+        {category && <input type="hidden" name="category" value={category} />}
         <select name="sort" defaultValue={sort} aria-label="Sort">
           <option value="ending">Ending soonest</option>
           <option value="newest">Newly listed</option>
@@ -52,9 +66,20 @@ export default async function Home({ searchParams }: { searchParams: SP }) {
         <button className="btn">Search</button>
       </form>
 
+      <nav className="chips" aria-label="Categories">
+        <Link href={catHref("")} className={`chip${!category ? " on" : ""}`}>
+          ✨ All
+        </Link>
+        {CATEGORIES.map((c) => (
+          <Link key={c} href={catHref(c)} className={`chip${category === c ? " on" : ""}`}>
+            {categoryEmoji(c)} {c}
+          </Link>
+        ))}
+      </nav>
+
       <div className="tabs">
         <Link href={qs("active")} className={view === "active" ? "on" : ""}>
-          Live auctions
+          <span className="live">Live auctions</span>
         </Link>
         <Link href={qs("ended")} className={view === "ended" ? "on" : ""}>
           Recently closed

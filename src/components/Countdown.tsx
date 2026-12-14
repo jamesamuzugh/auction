@@ -18,7 +18,7 @@ export default function Countdown({ endsAt, refreshOnEnd = false }: { endsAt: nu
   }, [left, refreshOnEnd, router]);
   const urgent = left != null && left > 0 && left < 3_600_000;
   return (
-    <span className="countdown" style={urgent ? { color: "var(--accent)" } : undefined} suppressHydrationWarning>
+    <span className={`countdown${urgent ? " urgent" : ""}`} suppressHydrationWarning>
       {left == null ? "…" : timeLeft(left)}
     </span>
   );
