@@ -9,6 +9,7 @@ import { formatMoney } from "@/lib/money.ts";
 import { dateTime } from "@/lib/format.ts";
 import Countdown from "./Countdown.tsx";
 import { Submit } from "./Form.tsx";
+import { ANTI_SNIPE_MINUTES } from "@/lib/rules.ts";
 
 export default function BidPanel({
   initial,
@@ -77,6 +78,11 @@ export default function BidPanel({
         {s.bid_count} bid{s.bid_count === 1 ? "" : "s"} · Minimum increment {formatMoney(s.min_increment_cents)} · Ends{" "}
         {dateTime(s.ends_at)}
       </div>
+      {open && (
+        <div className="small muted">
+          A bid in the last {ANTI_SNIPE_MINUTES} minutes adds {ANTI_SNIPE_MINUTES} minutes, so everyone gets a fair chance to answer.
+        </div>
+      )}
 
       {open && s.leading && <div className="msg ok">You're the highest bidder.</div>}
 
@@ -104,6 +110,11 @@ export default function BidPanel({
             />
           </label>
           <input type="hidden" name="auction_id" value={s.id} />
+          {state?.confirmBig && (
+            <label className="choice">
+              <input type="checkbox" name="confirm_big" value="1" required /> I mean this amount and will pay it if I win
+            </label>
+          )}
           <div className="row">
             <Submit>Place bid</Submit>
             {(

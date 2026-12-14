@@ -1,11 +1,15 @@
 "use client";
 
+import { useState } from "react";
 import { ActionForm, Submit } from "./Form.tsx";
 import {
   adminMarkPaidAction,
   acceptItemAction,
   adminConfirmDeliveryAction,
-  markShippedAction,
+  readyForCollectionAction,
+  assignCourierAction,
+  reviewDeliveryAction,
+  declineOfferAction,
   openDisputeAction,
   resolveDisputeAction,
   respondDisputeAction,
@@ -39,22 +43,65 @@ export function AddressForm({ order }: { order: Order }) {
         <label>Postal code <span className="hint">Optional</span><input name="postal" autoComplete="postal-code" defaultValue={order.ship_postal ?? ""} /></label>
         <label>Country<input name="country" autoComplete="country-name" defaultValue={order.ship_country ?? "Ghana"} required /></label>
       </div>
-      <p className="small muted" style={{ margin: 0 }}>Delivery is priced from your city and region and the item&apos;s size. You&apos;ll see the price before you pay.</p>
+      <PinPicker lat={order.ship_lat} lng={order.ship_lng} />
+      <p className="small muted" style={{ margin: 0 }}>
+        Delivery is priced from your city and region and the item&apos;s size. You&apos;ll see the price before you pay. If you change the
+        address after starting a payment, that checkout is cancelled: start a new one.
+      </p>
       <div><Submit>{order.ship_line1 ? "Update address" : "Save address"}</Submit></div>
     </ActionForm>
   );
 }
 
 
-export function ShipForm({ orderId, partners }: { orderId: number; partners: { id: number; label: string }[] }) {
-  if (partners.length === 0)
-    return <p className="muted" style={{ margin: 0 }}>No delivery partners are set up yet. Bidwell will add them shortly.</p>;
+/** Optional map pin from the winner's phone. Riders' failed-attempt locations are checked against it. */
+function PinPicker({ lat, lng }: { lat: number | null; lng: number | null }) {
+  const [pin, setPin] = useState<{ lat: number; lng: number } | null>(lat != null && lng != null ? { lat, lng } : null);
+  const [msg, setMsg] = useState("");
+  const grab = () => {
+    if (!("geolocation" in navigator)) return setMsg("This device can't share its location.");
+    setMsg("Getting your location…");
+    navigator.geolocation.getCurrentPosition(
+      (p) => {
+        setPin({ lat: p.coords.latitude, lng: p.coords.longitude });
+        setMsg(`Pinned (within ${Math.round(p.coords.accuracy)} m).`);
+      },
+      () => setMsg("Location wasn't shared."),
+      { enableHighAccuracy: true, timeout: 15000 }
+    );
+  };
   return (
-    <ActionForm action={markShippedAction}>
+    <div className="stack" style={{ gap: 4 }}>
+      <input type="hidden" name="lat" value={pin?.lat ?? ""} />
+      <input type="hidden" name="lng" value={pin?.lng ?? ""} />
+      <div className="row">
+        <button type="button" className="btn" onClick={grab}>{pin ? "Update my map pin" : "Pin my location"}</button>
+        <span className="small muted">{msg || (pin ? "Map pin saved." : "Optional. Do this at the delivery address.")}</span>
+      </div>
+      <span className="small muted">
+        A pin helps the rider find you, and Bidwell only accepts a &quot;nobody home&quot; report if the rider was near it.
+      </span>
+    </div>
+  );
+}
+
+/** The seller says the item is packed. Bidwell, not the seller, picks the delivery partner. */
+export function ReadyForm({ orderId }: { orderId: number }) {
+  return (
+    <ActionForm action={readyForCollectionAction}>
       <input type="hidden" name="order_id" value={orderId} />
-      <p className="small muted" style={{ margin: 0 }}>
-        Hand the item to a Bidwell delivery partner. They confirm delivery with the winner&apos;s delivery code or signature.
-      </p>
+      <div><Submit>The item is packed and ready for collection</Submit></div>
+    </ActionForm>
+  );
+}
+
+/** Admin: give a paid order to a delivery partner. */
+export function AssignCourierForm({ orderId, partners }: { orderId: number; partners: { id: number; label: string }[] }) {
+  if (partners.length === 0)
+    return <p className="muted" style={{ margin: 0 }}>No delivery partners are set up yet. Add one on the admin page.</p>;
+  return (
+    <ActionForm action={assignCourierAction}>
+      <input type="hidden" name="order_id" value={orderId} />
       <div className="two">
         <label>
           Delivery partner
@@ -67,8 +114,50 @@ export function ShipForm({ orderId, partners }: { orderId: number; partners: { i
         </label>
         <label>Tracking number <span className="hint">Optional</span><input name="tracking" /></label>
       </div>
-      <div><Submit>Hand over for delivery</Submit></div>
+      <div><Submit>Assign partner</Submit></div>
     </ActionForm>
+  );
+}
+
+/** Admin: check a signature delivery, or a set of failed attempts. */
+export function ReviewDeliveryForm({ orderId, kind }: { orderId: number; kind: "signature" | "attempts" }) {
+  return (
+    <ActionForm action={reviewDeliveryAction}>
+      <input type="hidden" name="order_id" value={orderId} />
+      <input type="hidden" name="kind" value={kind} />
+      <fieldset className="choices">
+        <legend>Decision</legend>
+        <label className="choice">
+          <input type="radio" name="decision" value="approve" required />{" "}
+          {kind === "signature" ? "Proof is good: start the check period" : "Attempts are genuine: send the item back to the seller"}
+        </label>
+        <label className="choice">
+          <input type="radio" name="decision" value="reject" />{" "}
+          {kind === "signature" ? "Not convincing: put it back out for delivery" : "Throw out the latest attempt: the partner must try again"}
+        </label>
+      </fieldset>
+      <label>Note <span className="hint">Needed when you don&apos;t accept it</span><input name="note" /></label>
+      <div><Submit>Save decision</Submit></div>
+    </ActionForm>
+  );
+}
+
+/** A runner-up who was offered the item can turn it down with no strike. */
+export function DeclineOfferForm({ orderId }: { orderId: number }) {
+  return (
+    <ActionForm action={declineOfferAction}>
+      <input type="hidden" name="order_id" value={orderId} />
+      <div><Submit className="btn">No thanks, decline the offer</Submit></div>
+    </ActionForm>
+  );
+}
+
+function PhotoInputs({ hint }: { hint: string }) {
+  return (
+    <label>
+      Photos <span className="hint">{hint}</span>
+      <input name="photos" type="file" accept="image/*" multiple />
+    </label>
   );
 }
 
@@ -122,9 +211,10 @@ export function DisputeForm({ orderId, reasons }: { orderId: number; reasons: st
       </label>
       <label>
         Details
-        <span className="hint">What you expected, what you got, and anything the seller told you. Photos can be sent to support.</span>
+        <span className="hint">What you expected, what you got, and anything the seller told you.</span>
         <textarea name="details" minLength={10} maxLength={4000} required />
       </label>
+      <PhotoInputs hint="Up to 3. Show the problem clearly: damage, the wrong item, the fault." />
       <div><Submit className="btn danger">Report a problem</Submit></div>
     </ActionForm>
   );
@@ -140,24 +230,54 @@ export function RespondForm({ orderId, disputeId }: { orderId: number; disputeId
         <span className="hint">Explain what you sent and include proof such as a courier receipt number.</span>
         <textarea name="response" maxLength={4000} required />
       </label>
+      <PhotoInputs hint="Up to 3. For example the item before you packed it." />
       <div><Submit>Send response</Submit></div>
     </ActionForm>
   );
 }
 
-export function ResolveForm({ orderId, disputeId, canResume }: { orderId: number; disputeId: number; canResume: boolean }) {
+export function ResolveForm({
+  orderId,
+  disputeId,
+  canResume,
+  canReturn,
+  partners,
+}: {
+  orderId: number;
+  disputeId: number;
+  canResume: boolean;
+  canReturn: boolean;
+  partners: { id: number; label: string }[];
+}) {
   return (
     <ActionForm action={resolveDisputeAction}>
       <input type="hidden" name="order_id" value={orderId} />
       <input type="hidden" name="dispute_id" value={disputeId} />
       <fieldset className="choices">
         <legend>Decision</legend>
-        <label className="choice"><input type="radio" name="outcome" value="refund" required /> Refund the winner in full</label>
+        {canReturn && (
+          <label className="choice">
+            <input type="radio" name="outcome" value="return" required /> Collect the item from the winner, then refund them in full once
+            the seller has it back
+          </label>
+        )}
+        <label className="choice"><input type="radio" name="outcome" value="refund" required /> Refund the winner in full now (item never arrived)</label>
         <label className="choice"><input type="radio" name="outcome" value="release" /> Pay the seller now</label>
         {canResume && (
           <label className="choice"><input type="radio" name="outcome" value="resume" /> Close the report and let the order continue</label>
         )}
       </fieldset>
+      {canReturn && partners.length > 0 && (
+        <label>
+          Partner to collect it <span className="hint">Only for the collect-then-refund decision</span>
+          <select name="courier_id" defaultValue="">
+            <option value="">Choose one</option>
+            {partners.map((p) => (
+              <option key={p.id} value={p.id}>{p.label}</option>
+            ))}
+          </select>
+        </label>
+      )}
       <label>
         Note to both sides
         <textarea name="note" required />

@@ -4,7 +4,13 @@ import { formatMoney } from "@/lib/money.ts";
 import { ORDER_LABEL, dateTime } from "@/lib/format.ts";
 import {
   adminAwaitingPayment,
+  adminDeliveryChecks,
   adminDisputes,
+  adminMismatchedPayments,
+  adminPhonesMissing,
+  adminStruck,
+  adminToAssign,
+  processingPercent,
   adminHeldOrders,
   adminOverview,
   adminPayouts,
@@ -12,7 +18,9 @@ import {
   feePercent,
 } from "@/lib/escrow.ts";
 import { payoutProvider } from "@/lib/payments/index.ts";
-import { AdminMarkPaidForm } from "@/components/OrderForms.tsx";
+import { AdminMarkPaidForm, AssignCourierForm } from "@/components/OrderForms.tsx";
+import { linkedAccountReport, loyalBidders } from "@/lib/linked.ts";
+import { MAX_STRIKES } from "@/lib/rules.ts";
 import AdminButton from "@/components/AdminButton.tsx";
 import { AddPartnerForm, RemovePartnerButton } from "@/components/PartnerForms.tsx";
 import { listDeliveryPartners } from "@/lib/auctions.ts";
@@ -48,6 +56,13 @@ export default async function Admin() {
   const partners = listDeliveryPartners(d);
   const idChecks = pendingIdChecks(d);
   const idDone = recentIdDecisions(d, 10);
+  const toAssign = adminToAssign(d);
+  const checks = adminDeliveryChecks(d);
+  const giveBack = adminMismatchedPayments(d);
+  const struck = adminStruck(d);
+  const linked = linkedAccountReport(d);
+  const loyal = loyalBidders(d);
+  const partnerOptions = partners.map((p) => ({ id: p.id, label: p.company ? `${p.company} (${p.name})` : p.name }));
   const photo = (f: string | null, alt: string) =>
     f ? (
       <a href={`/api/kyc/${f}`} target="_blank" rel="noopener">
@@ -68,15 +83,85 @@ export default async function Admin() {
         <div className="card"><span className="small muted">Owed to sellers</span><span className="v">{formatMoney(ov.owedCents)}</span></div>
         <div className="card"><span className="small muted">Fees earned ({feePercent()}%)</span><span className="v">{formatMoney(ov.feesCents)}</span></div>
         <div className="card"><span className="small muted">Delivery fees due to partners</span><span className="v">{formatMoney(ov.deliveryCents)}</span></div>
+        <div className="card"><span className="small muted">Est. payment costs ({processingPercent()}%)</span><span className="v">{formatMoney(ov.processingCents)}</span></div>
       </div>
       {!provider && <div className="msg err">No payout provider is connected, so released funds queue up until Paystack keys are set.</div>}
+      {adminPhonesMissing() && (
+        <div className="msg err">
+          Admin access only checks email addresses. Set ADMIN_PHONES to each admin&apos;s phone number so admins must also confirm a texted
+          code. Without it, anyone who signs up with an admin email first becomes an admin.
+        </div>
+      )}
+
+      <section>
+        <h2>Needs a delivery partner {toAssign.length > 0 && <span className="pill err">{toAssign.length}</span>}</h2>
+        <p className="small muted" style={{ marginTop: -6 }}>Paid orders. Bidwell picks the partner, never the seller.</p>
+        <div className="card table-wrap">
+          {toAssign.length === 0 ? <div className="empty-state">Nothing to assign.</div> : (
+            <table className="list">
+              <thead><tr><th>Order</th><th>Route</th><th>Seller ready?</th><th>Assign</th></tr></thead>
+              <tbody>
+                {toAssign.map((o) => (
+                  <tr key={o.id}>
+                    <td><Link href={`/orders/${o.id}`}>{o.auction_title}</Link><div className="small muted">{o.seller_name}</div></td>
+                    <td className="small">{o.pickup_city}, {o.pickup_region} → {o.ship_city}, {o.ship_region}</td>
+                    <td className="small">{o.ready_at ? dateTime(o.ready_at) : o.ship_by ? <>Not yet · due <Countdown endsAt={o.ship_by} /></> : "Not yet"}</td>
+                    <td style={{ minWidth: 280 }}><AssignCourierForm orderId={o.id} partners={partnerOptions} /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </section>
+
+      <section>
+        <h2>Delivery checks {checks.signatures.length + checks.failed.length > 0 && <span className="pill err">{checks.signatures.length + checks.failed.length}</span>}</h2>
+        <p className="small muted" style={{ marginTop: -6 }}>
+          Signature deliveries (no code) and orders with every failed attempt recorded. Open each to look at the photos and decide.
+        </p>
+        <div className="card table-wrap">
+          {checks.signatures.length + checks.failed.length === 0 ? <div className="empty-state">Nothing to check.</div> : (
+            <table className="list">
+              <tbody>
+                {checks.signatures.map((o) => (
+                  <tr key={`s${o.id}`}><td><Link href={`/orders/${o.id}`}>{o.auction_title}</Link></td><td>Signature delivery by {o.carrier}</td><td className="small">{dateTime(o.delivered_at)}</td></tr>
+                ))}
+                {checks.failed.map((o) => (
+                  <tr key={`f${o.id}`}><td><Link href={`/orders/${o.id}`}>{o.auction_title}</Link></td><td>Failed attempts by {o.carrier}</td><td></td></tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </section>
+
+      {giveBack.length > 0 && (
+        <section>
+          <h2>Payments to give back <span className="pill err">{giveBack.length}</span></h2>
+          <p className="small muted" style={{ marginTop: -6 }}>
+            These arrived but didn&apos;t count: an old checkout after the address changed, or the wrong amount. Refund each one in your
+            Paystack dashboard using its reference.
+          </p>
+          <div className="card table-wrap">
+            <table className="list">
+              <thead><tr><th>Order</th><th>Buyer</th><th>Amount</th><th>Reference</th></tr></thead>
+              <tbody>
+                {giveBack.map((p) => (
+                  <tr key={p.id}><td><Link href={`/orders/${p.order_id}`}>{p.auction_title}</Link></td><td>{p.buyer_name}</td><td>{formatMoney(p.amount_cents)}</td><td className="small">{p.reference}</td></tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
 
       <section>
         <h2>Reported problems {open.length > 0 && <span className="pill err">{open.length} open</span>}</h2>
         <div className="card table-wrap">
           {open.length === 0 ? <div className="empty-state">No open reports.</div> : (
             <table className="list">
-              <thead><tr><th>Order</th><th>Problem</th><th>Amount</th><th>Seller replied</th><th>Opened</th><th></th></tr></thead>
+              <thead><tr><th>Order</th><th>Problem</th><th>Amount</th><th>Seller replied</th><th>Buyer&apos;s reports</th><th>Opened</th><th></th></tr></thead>
               <tbody>
                 {open.map((x) => (
                   <tr key={x.id}>
@@ -84,6 +169,7 @@ export default async function Admin() {
                     <td>{x.reason}</td>
                     <td>{formatMoney(x.amount_cents)}</td>
                     <td>{x.seller_response ? "Yes" : <span className="muted">Not yet</span>}</td>
+                    <td>{x.buyer_reports > 2 ? <span className="pill err">{x.buyer_reports}</span> : x.buyer_reports}</td>
                     <td className="small">{dateTime(x.created_at)}</td>
                     <td><Link className="btn" href={`/orders/${x.order_id}`}>Review</Link></td>
                   </tr>
@@ -234,6 +320,40 @@ export default async function Admin() {
             </div>
           </details>
         )}
+      </section>
+
+      <section>
+        <h2>Account warnings</h2>
+        <p className="small muted" style={{ marginTop: -6 }}>
+          Linked accounts can&apos;t bid on each other&apos;s listings. These lists are flags to look into, not proof. Members with{" "}
+          {MAX_STRIKES} strikes can&apos;t bid or sell.
+        </p>
+        <div className="card pad stack">
+          <strong>Linked accounts that traded with each other</strong>
+          {linked.length === 0 ? <span className="muted small">None.</span> : (
+            <table className="list"><tbody>
+              {linked.map((l, i) => <tr key={i}><td>{l.a_name} (bidder or buyer)</td><td>{l.b_name} (seller)</td><td className="small">{l.reason}</td></tr>)}
+            </tbody></table>
+          )}
+          <strong>Bidders who mostly bid on one seller and rarely win</strong>
+          {loyal.length === 0 ? <span className="muted small">None.</span> : (
+            <table className="list"><tbody>
+              {loyal.map((l, i) => <tr key={i}><td>{l.bidder_name}</td><td>on {l.seller_name}&apos;s items</td><td className="small">{l.auctions} auctions ({Math.round(l.share * 100)}% of their bidding), {l.wins} won</td></tr>)}
+            </tbody></table>
+          )}
+          <strong>Members with strikes</strong>
+          {struck.length === 0 ? <span className="muted small">None.</span> : (
+            <table className="list"><tbody>
+              {struck.map((u) => (
+                <tr key={u.id}>
+                  <td>{u.name} <span className="small muted">{u.email}</span></td>
+                  <td>{u.strikes >= MAX_STRIKES ? <span className="pill err">{u.strikes} · blocked</span> : u.strikes}</td>
+                  <td><AdminButton op="clear_strikes" id={u.id}>Clear strikes</AdminButton></td>
+                </tr>
+              ))}
+            </tbody></table>
+          )}
+        </div>
       </section>
 
       <section>

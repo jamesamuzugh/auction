@@ -8,7 +8,8 @@ import {
   createPayment,
   getOrderForAuction,
   addDeliveryPartner,
-  markShipped,
+  markReadyForCollection,
+  assignCourier,
   placeBid,
   setShippingAddress,
 } from "../src/lib/auctions.ts";
@@ -75,7 +76,8 @@ ended.forEach(([title, category, start, description], i) => {
   if (i === 1) {
     const p = createPayment(db, o.id, buyer.id, "demo", process.env.NEXT_PUBLIC_CURRENCY ?? "GHS");
     applyPaymentResult(db, p.reference, { status: "success", amountCents: p.amount_cents, currency: p.currency }, "demo checkout");
-    markShipped(db, o.id, seller.id, rider.id, "GH4471902");
+    markReadyForCollection(db, o.id, seller.id);
+    assignCourier(db, o.id, rider.id, "GH4471902");
   }
 });
 

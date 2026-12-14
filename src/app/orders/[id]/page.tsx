@@ -1,13 +1,14 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { db, moveMoney, requireUser } from "@/lib/server.ts";
-import { deliveryAttempts, getOrder, listDeliveryPartners, MAX_DELIVERY_ATTEMPTS, orderEvents } from "@/lib/auctions.ts";
+import { awaitingReturnReview, deliveryAttempts, getOrder, listDeliveryPartners, MAX_DELIVERY_ATTEMPTS, orderEvents } from "@/lib/auctions.ts";
 import { formatMoney, CURRENCY } from "@/lib/money.ts";
 import { ORDER_LABEL, ORDER_STEPS, dateTime } from "@/lib/format.ts";
 import {
   DISPUTE_REASONS,
   canDispute,
   disputesForOrder,
+  disputePhotos,
   failedDeliverySplit,
   feePercent,
   saleSplit,
@@ -21,14 +22,17 @@ import {
   AddressForm,
   AdminDeliveryForm,
   AdminMarkPaidForm,
+  AssignCourierForm,
+  DeclineOfferForm,
   DisputeForm,
+  ReadyForm,
+  ReviewDeliveryForm,
   PayForm,
   ResolveForm,
   RespondForm,
-  ShipForm,
 } from "@/components/OrderForms.tsx";
 import Countdown from "@/components/Countdown.tsx";
-import { disputeWindowHours, hoursText } from "@/lib/rules.ts";
+import { checkHoursFor, feeBase, hoursText } from "@/lib/rules.ts";
 
 export const dynamic = "force-dynamic";
 
@@ -77,6 +81,13 @@ export default async function OrderPage({
   const flow = o.status === "completed" ? 5 : ORDER_STEPS.findIndex((s) => s.key === o.status);
   const stepIdx = o.status === "disputed" && openDispute ? ORDER_STEPS.findIndex((s) => s.key === openDispute.prev_status) : flow;
   const releaseWindowOpen = o.status === "delivered" && o.release_at != null;
+  const checkWindow = `${hoursText(checkHoursFor(o.auction_category))} of daytime`;
+  const partners = listDeliveryPartners(d)
+    .filter((p) => p.id !== o.buyer_id && p.id !== o.seller_id)
+    .map((p) => ({ id: p.id, label: p.company ? `${p.company} (${p.name})` : p.name }));
+  const returnReview = me.isAdmin && awaitingReturnReview(d, o);
+  const firstName = (n: string) => n.trim().split(/\s+/)[0];
+  const feeOf = feeBase() === "total" ? "the total" : "the winning bid";
 
   return (
     <div style={{ maxWidth: 760, margin: "0 auto", display: "grid", gap: 18 }}>
@@ -85,7 +96,13 @@ export default async function OrderPage({
         <h1 style={{ marginTop: 8 }}>{o.auction_title}</h1>
         <div className="row muted small">
           <span>Order #{o.id}</span>·<span>Won for <strong style={{ color: "var(--text)" }}>{formatMoney(o.amount_cents)}</strong></span>·
-          <span>{isBuyer ? `Seller: ${o.seller_name}` : `Winner: ${o.buyer_name} (${o.buyer_email})`}</span>
+          <span>
+            {isBuyer
+              ? `Seller: ${firstName(o.seller_name)}`
+              : me.isAdmin
+                ? `Winner: ${o.buyer_name} (${o.buyer_email})`
+                : `Winner: ${firstName(o.buyer_name)}`}
+          </span>
           {me.isAdmin && !isBuyer && !isSeller && <span className="pill accent">Admin view · Seller: {o.seller_name}</span>}
         </div>
       </div>
@@ -123,14 +140,14 @@ export default async function OrderPage({
           ) : isBuyer ? (
             <p>
               The seller doesn&apos;t get your money until our delivery partner confirms delivery. You then have{" "}
-              {hoursText(disputeWindowHours())} to check the item and accept it or report a problem.{" "}
+              {checkWindow} to check the item and accept it or report a problem.{" "}
               <Link href="/how-it-works#escrow">How escrow works</Link>
             </p>
           ) : (
             <p>
               You&apos;ll be paid {formatMoney(split.seller)} (after the {formatMoney(split.fee)} Bidwell fee and{" "}
               {formatMoney(split.delivery)} delivery) once the delivery partner confirms delivery and the winner
-              accepts the item, or {hoursText(disputeWindowHours())} after delivery if they don&apos;t report a problem.{" "}
+              accepts the item, or after {checkWindow} from delivery if they don&apos;t report a problem.{" "}
               <Link href="/how-it-works#payouts">How payouts work</Link>
             </p>
           )}
@@ -138,6 +155,17 @@ export default async function OrderPage({
       )}
 
       {/* What the current person needs to do next */}
+      {isBuyer && ["awaiting_address", "awaiting_payment"].includes(o.status) && o.pay_by && (
+        <div className={`msg ${o.offer_round ? "note" : "err"}`}>
+          {o.offer_round
+            ? "The winner didn't pay, so this item is offered to you at your own highest bid. "
+            : ""}
+          Add your address and pay within <Countdown endsAt={o.pay_by} refreshOnEnd /> ({dateTime(o.pay_by)}).{" "}
+          {o.offer_round ? "If you don't, the order is cancelled with no penalty." : "If you don't, you get a strike and the item goes to the next bidder."}{" "}
+          <Link href="/how-it-works#winning">Why</Link>
+          {o.offer_round === 1 && <div style={{ marginTop: 8 }}><DeclineOfferForm orderId={o.id} /></div>}
+        </div>
+      )}
       {isBuyer && o.status === "awaiting_address" && (
         <div className="card pad">
           <h2 style={{ marginTop: 0 }}>Where should we ship it?</h2>
@@ -178,9 +206,19 @@ export default async function OrderPage({
       {isBuyer && o.status === "delivered" && o.escrow_status === "held" && (
         <div className="card pad" style={{ display: "grid", gap: 8 }}>
           <h2 style={{ margin: 0 }}>Check your item</h2>
-          <p style={{ margin: 0 }}>
-            If it&apos;s in good condition and as described, accept it and the seller is paid now. If something is wrong, report a
-            problem below before <strong>{dateTime(o.release_at!)}</strong>. If you do neither, the seller is paid then.
+          {o.release_at ? (
+            <p style={{ margin: 0 }}>
+              If it&apos;s in good condition and as described, accept it and the seller is paid now. If something is wrong, report a
+              problem below before <strong>{dateTime(o.release_at)}</strong>. If you do neither, the seller is paid then.
+            </p>
+          ) : (
+            <p style={{ margin: 0 }}>
+              The rider confirmed this delivery with a signature, so Bidwell is checking their proof before the check period starts.
+              <strong> If you didn&apos;t receive the item, report a problem below now.</strong>
+            </p>
+          )}
+          <p className="small muted" style={{ margin: 0 }}>
+            Take your time. Never accept the item just because the rider asks you to: riders don&apos;t need you to accept anything.
           </p>
           <AcceptForm orderId={o.id} />
         </div>
@@ -188,9 +226,54 @@ export default async function OrderPage({
       {isSeller && o.status === "awaiting_address" && <div className="card pad muted">Waiting for the winner to add their shipping address.</div>}
       {isSeller && o.status === "awaiting_payment" && <div className="card pad muted">Waiting for the winner to pay. Don&apos;t ship until this order shows as paid.</div>}
       {isSeller && o.status === "paid" && (
+        <div className="card pad" style={{ display: "grid", gap: 8 }}>
+          <h2 style={{ margin: 0 }}>Get the item ready</h2>
+          {o.ready_at ? (
+            <p style={{ margin: 0 }}>Thanks. Bidwell is assigning a delivery partner to collect it. Only hand it to the partner named here.</p>
+          ) : (
+            <>
+              <p style={{ margin: 0 }}>
+                Pack the item and tell us it&apos;s ready. Bidwell assigns the delivery partner who collects it.
+                {o.ship_by && (
+                  <>
+                    {" "}Do this within <Countdown endsAt={o.ship_by} refreshOnEnd /> ({dateTime(o.ship_by)}), or the winner is refunded and
+                    you get a strike.
+                  </>
+                )}
+              </p>
+              <ReadyForm orderId={o.id} />
+            </>
+          )}
+        </div>
+      )}
+      {me.isAdmin && o.status === "paid" && (
         <div className="card pad">
-          <h2 style={{ marginTop: 0 }}>Ship the item</h2>
-          <ShipForm orderId={o.id} partners={listDeliveryPartners(d).map((p) => ({ id: p.id, label: p.company ? `${p.company} (${p.name})` : p.name }))} />
+          <h2 style={{ marginTop: 0 }}>Admin: assign a delivery partner</h2>
+          <p className="small muted" style={{ marginTop: 0 }}>
+            {o.ready_at ? `Seller marked it ready ${dateTime(o.ready_at)}.` : "The seller hasn't marked it ready yet."} The partner can&apos;t
+            be the buyer or the seller.
+          </p>
+          <AssignCourierForm orderId={o.id} partners={partners} />
+        </div>
+      )}
+      {me.isAdmin && o.status === "delivered" && o.delivery_review === "pending" && (
+        <div className="card pad">
+          <h2 style={{ marginTop: 0 }}>Admin: check this signature delivery</h2>
+          <p className="small muted" style={{ marginTop: 0 }}>
+            The rider used a signature, not the winner&apos;s code. Look at the photo and signature below. Call the winner if unsure. The
+            seller can&apos;t be paid until you approve.
+          </p>
+          <ReviewDeliveryForm orderId={o.id} kind="signature" />
+        </div>
+      )}
+      {returnReview && (
+        <div className="card pad">
+          <h2 style={{ marginTop: 0 }}>Admin: check the failed attempts</h2>
+          <p className="small muted" style={{ marginTop: 0 }}>
+            Look at each photo, time and location below. Call the winner if unsure. Approving sends the item back to the seller at the
+            winner&apos;s cost.
+          </p>
+          <ReviewDeliveryForm orderId={o.id} kind="attempts" />
         </div>
       )}
       {isSeller && o.status === "shipped" && (
@@ -223,8 +306,14 @@ export default async function OrderPage({
 
       {o.status === "returning" && (
         <div className="card pad dispute open">
-          <h2 style={{ margin: 0 }}>Delivery failed {MAX_DELIVERY_ATTEMPTS} times</h2>
-          {isBuyer && (
+          <h2 style={{ margin: 0 }}>{o.return_kind === "dispute" ? "Going back to the seller after your report" : `Delivery failed ${MAX_DELIVERY_ATTEMPTS} times`}</h2>
+          {isBuyer && o.return_kind === "dispute" && (
+            <p>
+              A delivery partner will collect the item from you. Once the seller has it back you&apos;re refunded{" "}
+              <strong>{formatMoney(o.total_cents)}</strong> in full.
+            </p>
+          )}
+          {isBuyer && o.return_kind !== "dispute" && (
             <p>
               The item is going back to the seller at your cost. Once it&apos;s returned you&apos;ll be refunded{" "}
               <strong>{formatMoney(failSplit.refund)}</strong>: the {formatMoney(failSplit.total)} you paid, less the{" "}
@@ -243,7 +332,7 @@ export default async function OrderPage({
 
       {attempts.length > 0 && (
         <div className="card pad" style={{ display: "grid", gap: 12 }}>
-          <h2 style={{ margin: 0 }}>Failed delivery attempts ({attempts.length} of {MAX_DELIVERY_ATTEMPTS})</h2>
+          <h2 style={{ margin: 0 }}>Failed delivery attempts ({attempts.filter((t) => !t.voided).length} of {MAX_DELIVERY_ATTEMPTS})</h2>
           {attempts.map((t) => (
             <div key={t.id} className="attempt">
               <a href={`/api/proofs/${t.photo_path}`} target="_blank" rel="noreferrer">
@@ -251,7 +340,7 @@ export default async function OrderPage({
                 <img src={`/api/proofs/${t.photo_path}`} alt={`Photo from attempt ${t.attempt_no}`} />
               </a>
               <div style={{ display: "grid", gap: 2, minWidth: 0 }}>
-                <strong>Attempt {t.attempt_no} · {dateTime(t.created_at)}</strong>
+                <strong>Attempt {t.attempt_no} · {dateTime(t.created_at)}{t.voided ? " · not accepted by Bidwell" : ""}</strong>
                 <span>{t.note}</span>
                 <span className="small muted">
                   {t.lat != null && t.lng != null ? (
@@ -280,6 +369,7 @@ export default async function OrderPage({
           </div>
           <div className="small muted">Reported {dateTime(x.created_at)}</div>
           <p className="pre">{x.details}</p>
+          <DisputePhotos photos={disputePhotos(d, x.id)} />
           {x.seller_response && (
             <div className="quote"><div className="small muted">Seller&apos;s response</div><p className="pre">{x.seller_response}</p></div>
           )}
@@ -290,7 +380,7 @@ export default async function OrderPage({
           {x.status === "open" && isBuyer && <p className="small muted">Bidwell will look at both sides and decide. The money stays frozen until then.</p>}
           {x.status === "open" && me.isAdmin && (
             <div style={{ marginTop: 12 }}>
-              <ResolveForm orderId={o.id} disputeId={x.id} canResume />
+              <ResolveForm orderId={o.id} disputeId={x.id} canResume canReturn={!!o.delivered_at} partners={partners} />
             </div>
           )}
         </div>
@@ -329,6 +419,12 @@ export default async function OrderPage({
             {o.delivery_method === "admin" && <>Confirmed by Bidwell: {o.delivery_recipient}</>}
             {o.delivered_at && <span className="muted"> · {dateTime(o.delivered_at)} · {o.carrier}</span>}
           </div>
+          {o.delivery_photo && (
+            <a href={`/api/proofs/${o.delivery_photo}`} target="_blank" rel="noreferrer">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src={`/api/proofs/${o.delivery_photo}`} alt="Handover photo" className="kyc" />
+            </a>
+          )}
           {o.delivery_signature && (
             // eslint-disable-next-line @next/next/no-img-element
             <img src={o.delivery_signature} alt={`Signature of ${o.delivery_recipient}`} className="sigimg" />
@@ -345,14 +441,14 @@ export default async function OrderPage({
             <tr><th>Total paid by the winner</th><th className="num">{formatMoney(o.total_cents)}</th></tr>
             {(isSeller || me.isAdmin) && !["returning", "returned", "refunded"].includes(o.status) && (
               <>
-                <tr><td>Bidwell fee ({feePercent()}% of the total)</td><td className="num">−{formatMoney(split.fee)}</td></tr>
+                <tr><td>Bidwell fee ({feePercent()}% of {feeOf})</td><td className="num">−{formatMoney(split.fee)}</td></tr>
                 <tr><td>Delivery, paid to the partner</td><td className="num">−{formatMoney(split.delivery)}</td></tr>
                 <tr><th>Seller receives</th><th className="num">{formatMoney(split.seller)}</th></tr>
               </>
             )}
-            {["returning", "returned"].includes(o.status) || (o.status === "refunded" && o.returned_at) ? (
+            {o.return_kind !== "dispute" && (["returning", "returned"].includes(o.status) || (o.status === "refunded" && o.returned_at)) ? (
               <>
-                <tr><td>Bidwell fee ({feePercent()}% of the total)</td><td className="num">−{formatMoney(failSplit.fee)}</td></tr>
+                <tr><td>Bidwell fee ({feePercent()}% of {feeOf})</td><td className="num">−{formatMoney(failSplit.fee)}</td></tr>
                 <tr><td>Delivery</td><td className="num">−{formatMoney(failSplit.delivery)}</td></tr>
                 <tr><td>Return to seller</td><td className="num">−{formatMoney(failSplit.returnFee)}</td></tr>
                 <tr><th>Refunded to the winner</th><th className="num">{formatMoney(failSplit.refund)}</th></tr>
@@ -362,7 +458,10 @@ export default async function OrderPage({
         </table>
       </div>
 
-      {o.ship_line1 && (isBuyer || isSeller || me.isAdmin) && (
+      {o.ship_line1 && isSeller && !me.isAdmin && (
+        <div className="card pad small muted">Delivering to {o.ship_city}, {o.ship_region}. Bidwell&apos;s partner has the full address.</div>
+      )}
+      {o.ship_line1 && (isBuyer || me.isAdmin) && (
         <div className="card pad">
           <h2 style={{ marginTop: 0 }}>Shipping address</h2>
           <address style={{ fontStyle: "normal" }}>
@@ -397,6 +496,20 @@ export default async function OrderPage({
           </table>
         </div>
       </div>
+    </div>
+  );
+}
+
+function DisputePhotos({ photos }: { photos: { id: number; path: string }[] }) {
+  if (photos.length === 0) return null;
+  return (
+    <div className="row">
+      {photos.map((p) => (
+        <a key={p.id} href={`/api/proofs/${p.path}`} target="_blank" rel="noreferrer">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src={`/api/proofs/${p.path}`} alt="Photo sent with the report" className="kyc" />
+        </a>
+      ))}
     </div>
   );
 }

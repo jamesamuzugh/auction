@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import { tx } from "./db.ts";
 import { AuctionError } from "./auctions.ts";
 import { normalizePhone } from "./sms.ts";
-import { MIN_AGE } from "./rules.ts";
+import { MAX_STRIKES, MIN_AGE } from "./rules.ts";
 
 /**
  * Verification for buyers and sellers, in two steps:
@@ -57,6 +57,10 @@ export function verificationFor(db: DatabaseSync, userId: number): Verification 
 
 /** Throws a friendly error unless the user has finished both steps. `doing` completes "Verify your account to …". */
 export function assertVerified(db: DatabaseSync, userId: number, doing: string) {
+  const u = db.prepare(`SELECT role, strikes FROM users WHERE id = ?`).get(userId) as { role: string; strikes: number } | undefined;
+  if (u?.role === "courier") throw new AuctionError(`Delivery partner accounts can't ${doing}. Use a separate personal account.`);
+  if (u && u.strikes >= MAX_STRIKES)
+    throw new AuctionError(`Your account can't ${doing} because it has ${u.strikes} strikes for unpaid wins or items not sent. Contact Bidwell.`);
   const v = verificationFor(db, userId);
   if (v.verified) return;
   const step = !v.phoneVerified ? "confirm your phone number" : v.idStatus === "pending" ? "wait for your ID check" : "verify your ID";
@@ -126,6 +130,17 @@ export type IdSubmission = {
 
 const cleanDocNumber = (s: string) => s.trim().toUpperCase().replace(/\s+/g, "");
 
+/** "Ama  K. Mensah" and "mensah ama k" compare the same: lower case, letters only, words sorted. */
+export function nameKey(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/[^a-z\s]/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length > 1)
+    .sort()
+    .join(" ");
+}
+
 /** Checks the typed details before any photo is saved. */
 export function validateIdDetails(db: DatabaseSync, userId: number, d: Pick<IdSubmission, "docType" | "docNumber" | "fullName" | "dateOfBirth">, now = Date.now()) {
   const doc = DOC_TYPES.find((t) => t.value === d.docType);
@@ -145,6 +160,12 @@ export function validateIdDetails(db: DatabaseSync, userId: number, d: Pick<IdSu
     .prepare(`SELECT 1 FROM id_checks WHERE doc_number = ? AND user_id <> ? AND status IN ('pending','approved')`)
     .get(num, userId);
   if (dup) throw new AuctionError("That ID is already linked to another Bidwell account. Contact Bidwell if this is a mistake.");
+  // One person, one account: a different document with the same name and date of birth is the same person.
+  const sameDob = db
+    .prepare(`SELECT full_name FROM id_checks WHERE date_of_birth = ? AND user_id <> ? AND status IN ('pending','approved')`)
+    .all(d.dateOfBirth, userId) as { full_name: string }[];
+  if (sameDob.some((r) => nameKey(r.full_name) === nameKey(d.fullName)))
+    throw new AuctionError("Someone with this name and date of birth already has a Bidwell account. Each person can have one account. Contact Bidwell if this is a mistake.");
   return { needsBack: doc.needsBack, docNumber: num };
 }
 

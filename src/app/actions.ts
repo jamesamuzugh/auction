@@ -7,8 +7,23 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
 import { getDb } from "@/lib/db.ts";
-import { db, currentUser, moveMoney, SESSION_COOKIE, type FormState } from "@/lib/server.ts";
-import { authenticate, createSession, deleteSession, registerUser } from "@/lib/users.ts";
+import { db, clientIp, currentUser, moveMoney, SESSION_COOKIE, type FormState } from "@/lib/server.ts";
+import {
+  authenticate,
+  checkLock,
+  clearFailures,
+  createSession,
+  deleteAllSessions,
+  deleteSession,
+  markAdminSession,
+  recordFailure,
+  registerUser,
+  setPassword,
+  userByEmail,
+} from "@/lib/users.ts";
+import { issueCode, useCode } from "@/lib/codes.ts";
+import { recordDevice } from "@/lib/linked.ts";
+import { LOGIN_LOCK_MINUTES, MAX_LOGIN_FAILURES } from "@/lib/rules.ts";
 import {
   AuctionError,
   CATEGORIES,
@@ -24,21 +39,30 @@ import {
   confirmDeliveryByPartner,
   confirmReturnToSeller,
   recordFailedAttempt,
+  MAX_DELIVERY_ATTEMPTS,
   removeDeliveryPartner,
   markPaidOffline,
-  markShipped,
+  markReadyForCollection,
+  assignCourier,
+  reviewSignatureDelivery,
+  reviewFailedAttempts,
+  BigBidError,
   parseMoney,
   placeBid,
   setShippingAddress,
 } from "@/lib/auctions.ts";
 import { getProvider } from "@/lib/payments/index.ts";
-import { saveKycPhoto, saveProofPhoto, uploadDir } from "@/lib/proofs.ts";
+import { saveKycPhoto, saveOptionalPhotos, saveProofPhoto, uploadDir } from "@/lib/proofs.ts";
 import { setDeliveryRate } from "@/lib/delivery.ts";
 import { BANDS, GHANA_REGIONS, SIZES, type DistanceBand, type ItemSize } from "@/lib/places.ts";
 import { smsProvider } from "@/lib/sms.ts";
 import { assertVerified, confirmPhoneCode, reviewIdCheck, startPhoneCheck, submitIdCheck, validateIdDetails } from "@/lib/verify.ts";
 import {
   DISPUTE_REASONS,
+  MAX_DISPUTE_PHOTOS,
+  clearStrikes,
+  declineSecondChance,
+  getPayoutAccount,
   acceptItem,
   settleReturnedOrder,
   markRefundDoneManually,
@@ -57,6 +81,25 @@ function safeNext(n: string) {
   return n.startsWith("/") && !n.startsWith("//") ? n : "/";
 }
 
+const DEVICE_COOKIE = "did";
+
+/** A long-lived random id for this browser, used to spot one person running several accounts. */
+async function deviceId(): Promise<string> {
+  const jar = await cookies();
+  let id = jar.get(DEVICE_COOKIE)?.value ?? "";
+  if (!/^[\w-]{16,64}$/.test(id)) {
+    id = crypto.randomBytes(18).toString("base64url");
+    jar.set(DEVICE_COOKIE, id, {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: process.env.NODE_ENV === "production",
+      maxAge: 2 * 365 * 86_400,
+      path: "/",
+    });
+  }
+  return id;
+}
+
 async function startSession(userId: number) {
   const { token, expires } = createSession(getDb(), userId);
   (await cookies()).set(SESSION_COOKIE, token, {
@@ -66,7 +109,10 @@ async function startSession(userId: number) {
     expires,
     path: "/",
   });
+  recordDevice(getDb(), userId, await deviceId(), await clientIp());
 }
+
+const LOCK_MS = LOGIN_LOCK_MINUTES * 60_000;
 
 /** Turns expected validation errors into form messages and lets anything else surface. */
 function fail(e: unknown): FormState {
@@ -76,7 +122,12 @@ function fail(e: unknown): FormState {
 
 export async function registerAction(_: FormState, f: FormData): Promise<FormState> {
   try {
-    const u = registerUser(getDb(), str(f, "email"), str(f, "name"), str(f, "password"));
+    const d = getDb();
+    const ipKey = `signup:${await clientIp()}`;
+    const locked = checkLock(d, ipKey);
+    if (locked) throw new AuctionError("Too many new accounts from this network. Try again later.");
+    recordFailure(d, ipKey, 5, 3_600_000); // at most 5 sign-ups an hour from one network
+    const u = registerUser(d, str(f, "email"), str(f, "name"), str(f, "password"));
     await startSession(u.id);
   } catch (e) {
     return fail(e);
@@ -86,12 +137,95 @@ export async function registerAction(_: FormState, f: FormData): Promise<FormSta
 
 export async function loginAction(_: FormState, f: FormData): Promise<FormState> {
   try {
-    const u = authenticate(getDb(), str(f, "email"), str(f, "password"));
+    const d = getDb();
+    const emailKey = `login:${str(f, "email").trim().toLowerCase()}`;
+    const ipKey = `loginip:${await clientIp()}`;
+    const locked = checkLock(d, emailKey) ?? checkLock(d, ipKey);
+    if (locked) throw new AuctionError(locked);
+    let u;
+    try {
+      u = authenticate(d, str(f, "email"), str(f, "password"));
+    } catch (e) {
+      recordFailure(d, emailKey, MAX_LOGIN_FAILURES, LOCK_MS);
+      recordFailure(d, ipKey, MAX_LOGIN_FAILURES * 4, LOCK_MS);
+      throw e;
+    }
+    clearFailures(d, emailKey);
     await startSession(u.id);
   } catch (e) {
     return fail(e);
   }
   redirect(safeNext(str(f, "next")));
+}
+
+/** Step 1 of a password reset: text a code to the account's verified phone. Says the same thing whether or not the account exists. */
+export async function requestResetAction(_: FormState, f: FormData): Promise<FormState> {
+  const email = str(f, "email").trim().toLowerCase();
+  const done: FormState = {
+    ok: "If that account has a verified phone, we've texted it a code. Enter it below with your new password.",
+    step: "code",
+  };
+  try {
+    const d = getDb();
+    const ipKey = `reset:${await clientIp()}`;
+    if (checkLock(d, ipKey)) throw new AuctionError("Too many reset requests. Try again later.");
+    recordFailure(d, ipKey, 10, 3_600_000);
+    const u = userByEmail(d, email);
+    if (!u?.phone || !u.phone_verified_at) return done;
+    const code = issueCode(d, "reset", email, { userId: u.id });
+    const r = await smsProvider().send(u.phone, `Your Bidwell password reset code is ${code}. It expires in 10 minutes. Never share it.`);
+    if (r.ok && r.demoCode) return { ...done, ok: `Demo mode, no text was sent. The code is ${r.demoCode}.` };
+    return done;
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+/** Step 2: the code and a new password. Signs out every other session. */
+export async function resetPasswordAction(_: FormState, f: FormData): Promise<FormState> {
+  const email = str(f, "email").trim().toLowerCase();
+  try {
+    const d = getDb();
+    const data = useCode<{ userId: number }>(d, "reset", email, str(f, "code"));
+    if (!data) throw new AuctionError("Ask for a new code.");
+    setPassword(d, data.userId, str(f, "password"));
+    deleteAllSessions(d, data.userId);
+    clearFailures(d, `login:${email}`);
+    await startSession(data.userId);
+  } catch (e) {
+    const r = fail(e);
+    return r ? { ...r, step: "code" } : r;
+  }
+  redirect("/account");
+}
+
+/** Admins confirm a texted code once per session before they can use the admin pages. */
+export async function sendAdminCodeAction(_: FormState): Promise<FormState> {
+  const user = await currentUser();
+  if (!user?.adminNeedsCode || !user.phone) return { error: "Nothing to confirm." };
+  try {
+    const token = (await cookies()).get(SESSION_COOKIE)?.value ?? "";
+    const code = issueCode(getDb(), "admin", token);
+    const r = await smsProvider().send(user.phone, `Your Bidwell admin sign-in code is ${code}. If you didn't just sign in, change your password now.`);
+    if (!r.ok) throw new AuctionError("We couldn't send the text. Try again in a minute.");
+    return { ok: r.demoCode ? `Demo mode, no text was sent. The code is ${r.demoCode}.` : `We texted a code to your phone ending ${user.phone.slice(-3)}.`, step: "code" };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+export async function confirmAdminCodeAction(_: FormState, f: FormData): Promise<FormState> {
+  const user = await currentUser();
+  if (!user?.adminNeedsCode) redirect("/admin");
+  try {
+    const token = (await cookies()).get(SESSION_COOKIE)?.value ?? "";
+    useCode(getDb(), "admin", token, str(f, "code"));
+    markAdminSession(getDb(), token);
+  } catch (e) {
+    const r = fail(e);
+    return r ? { ...r, step: "code" } : r;
+  }
+  redirect("/admin");
 }
 
 export async function logoutAction() {
@@ -176,8 +310,10 @@ export async function bidAction(_: FormState, f: FormData): Promise<FormState> {
     const amount = parseMoney(str(f, "amount"));
     assertVerified(db(), user.id, "bid");
     if (Number.isNaN(amount)) throw new AuctionError("Enter a valid bid amount.");
-    placeBid(db(), auctionId, user.id, amount);
+    recordDevice(getDb(), user.id, await deviceId(), await clientIp());
+    placeBid(db(), auctionId, user.id, amount, Date.now(), { confirmBig: str(f, "confirm_big") === "1" });
   } catch (e) {
+    if (e instanceof BigBidError) return { error: e.message, confirmBig: true };
     return fail(e);
   }
   revalidatePath(`/auctions/${auctionId}`);
@@ -216,6 +352,8 @@ export async function shippingAction(_: FormState, f: FormData): Promise<FormSta
       region: str(f, "region"),
       postal: str(f, "postal"),
       country: str(f, "country"),
+      lat: str(f, "lat") ? Number(str(f, "lat")) : null,
+      lng: str(f, "lng") ? Number(str(f, "lng")) : null,
     });
   } catch (e) {
     return fail(e);
@@ -225,15 +363,57 @@ export async function shippingAction(_: FormState, f: FormData): Promise<FormSta
 }
 
 
-export async function markShippedAction(_: FormState, f: FormData): Promise<FormState> {
+export async function readyForCollectionAction(_: FormState, f: FormData): Promise<FormState> {
   const { user, orderId } = await orderUser(f);
   try {
-    markShipped(db(), orderId, user.id, Number(str(f, "courier_id")), str(f, "tracking"));
+    markReadyForCollection(db(), orderId, user.id);
   } catch (e) {
     return fail(e);
   }
   revalidatePath(`/orders/${orderId}`);
-  return { ok: "Handed to the delivery partner." };
+  return { ok: "Thanks. Bidwell will assign a delivery partner to collect it." };
+}
+
+export async function assignCourierAction(_: FormState, f: FormData): Promise<FormState> {
+  const orderId = Number(str(f, "order_id"));
+  try {
+    await adminUser();
+    assignCourier(db(), orderId, Number(str(f, "courier_id")), str(f, "tracking"));
+  } catch (e) {
+    return fail(e);
+  }
+  await moveMoney();
+  revalidatePath(`/orders/${orderId}`);
+  revalidatePath("/admin");
+  return { ok: "Delivery partner assigned." };
+}
+
+export async function reviewDeliveryAction(_: FormState, f: FormData): Promise<FormState> {
+  const orderId = Number(str(f, "order_id"));
+  try {
+    await adminUser();
+    const approve = str(f, "decision") === "approve";
+    if (str(f, "kind") === "attempts") reviewFailedAttempts(db(), orderId, approve, str(f, "note"));
+    else reviewSignatureDelivery(db(), orderId, approve, str(f, "note"));
+  } catch (e) {
+    return fail(e);
+  }
+  await moveMoney();
+  revalidatePath(`/orders/${orderId}`);
+  revalidatePath("/admin");
+  return { ok: "Decision saved." };
+}
+
+export async function declineOfferAction(_: FormState, f: FormData): Promise<FormState> {
+  const { user, orderId } = await orderUser(f);
+  try {
+    declineSecondChance(db(), orderId, user.id);
+  } catch (e) {
+    return fail(e);
+  }
+  await moveMoney();
+  revalidatePath(`/orders/${orderId}`);
+  return { ok: "Offer declined. No strike." };
 }
 
 export async function acceptItemAction(_: FormState, f: FormData): Promise<FormState> {
@@ -257,13 +437,15 @@ export async function partnerDeliverAction(_: FormState, f: FormData): Promise<F
     if (user.role !== "courier") throw new AuctionError("Only delivery partners can confirm deliveries.");
     const recipientName = str(f, "recipient");
     if (str(f, "method") === "signature") {
-      confirmDeliveryByPartner(db(), orderId, user.id, { method: "signature", signature: str(f, "signature"), recipientName });
+      const photoPath = await saveProofPhoto(f.get("photo"), "Take a photo of the item being handed over. Signatures need a photo.");
+      confirmDeliveryByPartner(db(), orderId, user.id, { method: "signature", signature: str(f, "signature"), recipientName, photoPath });
     } else {
       confirmDeliveryByPartner(db(), orderId, user.id, { method: "code", code: str(f, "code"), recipientName });
     }
   } catch (e) {
     return fail(e);
   }
+  await moveMoney();
   revalidatePath("/deliveries");
   return { ok: `Order #${orderId} marked as delivered.` };
 }
@@ -288,8 +470,13 @@ export async function failedAttemptAction(_: FormState, f: FormData): Promise<Fo
   } catch (e) {
     return fail(e);
   }
+  await moveMoney();
   revalidatePath("/deliveries");
-  return { ok: n >= 3 ? "Third failed attempt recorded. Take the item back to the seller." : `Attempt ${n} of 3 recorded.` };
+  return {
+    ok: n >= MAX_DELIVERY_ATTEMPTS
+      ? `Attempt ${n} of ${MAX_DELIVERY_ATTEMPTS} recorded. Keep the item: Bidwell will check the attempts and tell you whether to return it.`
+      : `Attempt ${n} of ${MAX_DELIVERY_ATTEMPTS} recorded.`,
+  };
 }
 
 /** The partner hands an undeliverable item back to the seller. */
@@ -394,10 +581,12 @@ export async function openDisputeAction(_: FormState, f: FormData): Promise<Form
   try {
     const reason = str(f, "reason");
     if (!DISPUTE_REASONS.includes(reason)) throw new AuctionError("Choose what went wrong.");
-    openDispute(db(), orderId, user.id, reason, str(f, "details"));
+    const photos = await saveOptionalPhotos(f.getAll("photos"), MAX_DISPUTE_PHOTOS);
+    openDispute(db(), orderId, user.id, reason, str(f, "details"), Date.now(), photos);
   } catch (e) {
     return fail(e);
   }
+  await moveMoney();
   revalidatePath(`/orders/${orderId}`);
   return { ok: "Problem reported. The money stays with Bidwell until we've reviewed it." };
 }
@@ -405,7 +594,8 @@ export async function openDisputeAction(_: FormState, f: FormData): Promise<Form
 export async function respondDisputeAction(_: FormState, f: FormData): Promise<FormState> {
   const { user, orderId } = await orderUser(f);
   try {
-    respondToDispute(db(), Number(str(f, "dispute_id")), user.id, str(f, "response"));
+    const photos = await saveOptionalPhotos(f.getAll("photos"), MAX_DISPUTE_PHOTOS);
+    respondToDispute(db(), Number(str(f, "dispute_id")), user.id, str(f, "response"), Date.now(), photos);
   } catch (e) {
     return fail(e);
   }
@@ -424,8 +614,10 @@ export async function resolveDisputeAction(_: FormState, f: FormData): Promise<F
   try {
     const admin = await adminUser();
     const outcome = str(f, "outcome") as Resolution;
-    if (!["refund", "release", "resume"].includes(outcome)) throw new AuctionError("Choose a decision.");
-    resolveDispute(db(), Number(str(f, "dispute_id")), admin.id, outcome, str(f, "note"));
+    if (!["refund", "return", "release", "resume"].includes(outcome)) throw new AuctionError("Choose a decision.");
+    const courier = str(f, "courier_id") ? Number(str(f, "courier_id")) : undefined;
+    if (outcome === "return" && !courier) throw new AuctionError("Choose the delivery partner who will collect the item.");
+    resolveDispute(db(), Number(str(f, "dispute_id")), admin.id, outcome, str(f, "note"), Date.now(), courier);
   } catch (e) {
     return fail(e);
   }
@@ -456,6 +648,7 @@ export async function adminMoneyAction(_: FormState, f: FormData): Promise<FormS
     if (op === "retry_payout") retryPayout(getDb(), id);
     else if (op === "retry_refund") retryRefund(getDb(), id);
     else if (op === "refund_done") markRefundDoneManually(getDb(), id);
+    else if (op === "clear_strikes") clearStrikes(getDb(), id);
     else if (op !== "run") throw new AuctionError("Unknown action.");
     db();
     await moveMoney();
@@ -468,25 +661,47 @@ export async function adminMoneyAction(_: FormState, f: FormData): Promise<FormS
 
 /* ---------------------------------- Payouts --------------------------------- */
 
+/**
+ * Saving payout details takes two steps: the details, then a code texted to the member's
+ * verified phone. Someone who got into the account can't redirect payouts without the phone.
+ */
 export async function savePayoutAccountAction(_: FormState, f: FormData): Promise<FormState> {
   const user = await currentUser();
   if (!user) redirect("/login?next=/account/payouts");
+  const owner = String(user.id);
   try {
+    const d = getDb();
+    if (str(f, "code")) {
+      const input = useCode<Parameters<typeof savePayoutAccount>[2]>(d, "payout", owner, str(f, "code"));
+      if (!input) throw new AuctionError("Start again.");
+      const had = !!getPayoutAccount(d, user.id);
+      savePayoutAccount(d, user.id, input);
+      await moveMoney();
+      revalidatePath("/account/payouts");
+      return { ok: had ? "Payout details changed. Payouts wait a day after a change, and we've texted you about it." : "Payout details saved. Released funds will be sent here." };
+    }
+    if (!user.phone || !user.phone_verified_at) throw new AuctionError("Confirm your phone number on the Verify page first. We text it a code to protect your payouts.");
     const [bankCode, bankName] = str(f, "bank").split("|");
     const method = str(f, "method") === "bank" ? "bank" : "mobile_money";
-    savePayoutAccount(getDb(), user.id, {
+    const input = {
       method,
       bankCode: bankCode ?? "",
       bankName: bankName ?? "",
       accountNumber: str(f, "account_number"),
       accountName: str(f, "account_name"),
-    });
+    } as const;
+    // Check the details before texting a code.
+    if (!/^\d{6,20}$/.test(input.accountNumber.replace(/[\s-]/g, ""))) throw new AuctionError("Enter a valid account or phone number (digits only).");
+    if (!input.bankCode) throw new AuctionError(method === "bank" ? "Choose your bank." : "Choose your mobile money network.");
+    if (!input.accountName.trim()) throw new AuctionError("Enter the name on the account.");
+    const code = issueCode(d, "payout", owner, input);
+    const r = await smsProvider().send(user.phone, `Your Bidwell code to change payout details is ${code}. If you didn't ask for this, someone may have your password: change it now.`);
+    if (!r.ok) throw new AuctionError("We couldn't send the text. Try again in a minute.");
+    return { ok: r.demoCode ? `Demo mode, no text was sent. The code is ${r.demoCode}.` : `We texted a code to your phone ending ${user.phone.slice(-3)}. Enter it to save.`, step: "code" };
   } catch (e) {
-    return fail(e);
+    const r = fail(e);
+    return r && str(f, "code") ? { ...r, step: "code" } : r;
   }
-  await moveMoney();
-  revalidatePath("/account/payouts");
-  return { ok: "Payout details saved. Released funds will be sent here." };
 }
 
 // ---- Verification ----

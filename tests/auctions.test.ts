@@ -10,7 +10,8 @@ import {
   getOrderForAuction,
   setShippingAddress,
   markPaidOffline,
-  markShipped,
+  markReadyForCollection,
+  assignCourier,
   confirmDeliveryByPartner,
   addDeliveryPartner,
   minimumNextBid,
@@ -116,8 +117,10 @@ test("closing picks the highest bidder and the order runs through to delivery", 
   assert.equal(getOrderForAuction(db, id)!.escrow_status, "held");
   const rider = registerUser(db, "rider@example.com", "Rider", "password123");
   addDeliveryPartner(db, "rider@example.com", "DHL");
-  assert.throws(() => markShipped(db, o.id, seller.id, alice.id, "TRACK123"), /delivery partner/);
-  markShipped(db, o.id, seller.id, rider.id, "TRACK123");
+  assert.throws(() => markReadyForCollection(db, o.id, alice.id), /Only the seller/);
+  markReadyForCollection(db, o.id, seller.id);
+  assert.throws(() => assignCourier(db, o.id, alice.id, "TRACK123"), /delivery partner/);
+  assignCourier(db, o.id, rider.id, "TRACK123");
   assert.throws(
     () => setShippingAddress(db, o.id, bob.id, { name: "Bob", phone: "1", line1: "a", city: "c", region: "r", country: "k" }),
     /already paid/
@@ -133,7 +136,7 @@ test("closing picks the highest bidder and the order runs through to delivery", 
   assert.equal(done.tracking_number, "TRACK123");
   assert.deepEqual(
     orderEvents(db, o.id).map((e) => e.status),
-    ["awaiting_address", "awaiting_payment", "paid", "shipped", "delivered"]
+    ["awaiting_address", "awaiting_payment", "paid", "paid", "shipped", "delivered"]
   );
 });
 

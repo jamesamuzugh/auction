@@ -44,6 +44,13 @@ export default function DeliverForm({
         <>
           <SignaturePad onChange={setSignature} />
           <input type="hidden" name="signature" value={signature} />
+          {mode === "deliver" && (
+            <label>
+              Photo of the handover
+              <span className="hint">The item with the person receiving it. Bidwell checks signature deliveries before the seller is paid.</span>
+              <input name="photo" type="file" accept="image/*" capture="environment" required />
+            </label>
+          )}
         </>
       )}
       <div><Submit>{mode === "deliver" ? "Confirm delivery" : "Confirm returned to seller"}</Submit></div>
@@ -52,7 +59,7 @@ export default function DeliverForm({
 }
 
 /** Proof that the partner went to the address and couldn't deliver: photo, location, note. */
-export function FailedAttemptForm({ orderId, attempt }: { orderId: number; attempt: number }) {
+export function FailedAttemptForm({ orderId, attempt, max, gapText }: { orderId: number; attempt: number; max: number; gapText: string }) {
   const [loc, setLoc] = useState<{ lat: number; lng: number; acc: number } | null>(null);
   const [locMsg, setLocMsg] = useState("Getting your location…");
   useEffect(() => {
@@ -73,8 +80,9 @@ export function FailedAttemptForm({ orderId, attempt }: { orderId: number; attem
       <input type="hidden" name="lng" value={loc?.lng ?? ""} />
       <input type="hidden" name="accuracy" value={loc?.acc ?? ""} />
       <p className="small muted" style={{ margin: 0 }}>
-        Attempt {attempt} of 3. Take a photo showing you&apos;re at the address (gate, door or house number). After 3 failed attempts
-        the item goes back to the seller at the winner&apos;s cost.
+        Attempt {attempt} of {max}. You must be at the address with location turned on. Take a photo showing the gate, door or house
+        number. Attempts must be at least {gapText} apart, and the winner is texted after each one. After the last one, keep the item
+        until Bidwell tells you to return it.
       </p>
       <label>
         Photo at the address
@@ -85,7 +93,7 @@ export function FailedAttemptForm({ orderId, attempt }: { orderId: number; attem
         <input name="note" placeholder="e.g. Nobody home, called twice, no answer" required minLength={5} />
       </label>
       <div className={`small ${loc ? "" : "muted"}`}>{locMsg}</div>
-      <div><Submit className="btn danger">Record failed attempt</Submit></div>
+      <div><Submit className="btn danger">{loc ? "Record failed attempt" : "Waiting for your location…"}</Submit></div>
     </ActionForm>
   );
 }

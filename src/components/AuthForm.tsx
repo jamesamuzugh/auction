@@ -39,7 +39,8 @@ export default function AuthForm({ mode, next }: { mode: "login" | "register"; n
         <div className="small muted">
           {isLogin ? (
             <>
-              New here? <Link href={`/register?next=${encodeURIComponent(next)}`}>Create an account</Link>
+              New here? <Link href={`/register?next=${encodeURIComponent(next)}`}>Create an account</Link> ·{" "}
+              <Link href="/forgot">Forgot password?</Link>
             </>
           ) : (
             <>

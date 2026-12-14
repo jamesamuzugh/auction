@@ -234,6 +234,61 @@ CREATE TABLE IF NOT EXISTS delivery_attempts (
   UNIQUE (order_id, attempt_no)
 );
 
+-- Text messages waiting to go out. Written inside transactions, sent afterwards by sendNotifications().
+CREATE TABLE IF NOT EXISTS notifications (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id    INTEGER REFERENCES users(id),
+  phone      TEXT,
+  body       TEXT NOT NULL,
+  send_after INTEGER NOT NULL,
+  status     TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sent','failed','skipped')),
+  error      TEXT,
+  created_at INTEGER NOT NULL,
+  sent_at    INTEGER
+);
+CREATE INDEX IF NOT EXISTS notifications_due ON notifications(status, send_after);
+CREATE INDEX IF NOT EXISTS notifications_user ON notifications(user_id, id DESC);
+
+-- Wrong passwords and sign-ups, counted per email and per network address.
+CREATE TABLE IF NOT EXISTS login_failures (
+  key          TEXT PRIMARY KEY,
+  count        INTEGER NOT NULL,
+  first_at     INTEGER NOT NULL,
+  locked_until INTEGER
+);
+
+-- One-time codes: password resets, the admin second step and payout changes.
+CREATE TABLE IF NOT EXISTS one_time_codes (
+  purpose    TEXT NOT NULL,
+  owner      TEXT NOT NULL,
+  code_hash  TEXT NOT NULL,
+  data       TEXT,
+  attempts   INTEGER NOT NULL DEFAULT 0,
+  expires_at INTEGER NOT NULL,
+  sent_at    INTEGER NOT NULL,
+  PRIMARY KEY (purpose, owner)
+);
+
+-- Which browsers each member uses, to spot one person running several accounts.
+CREATE TABLE IF NOT EXISTS user_devices (
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  device_id  TEXT NOT NULL,
+  ip         TEXT,
+  first_seen INTEGER NOT NULL,
+  last_seen  INTEGER NOT NULL,
+  PRIMARY KEY (user_id, device_id)
+);
+CREATE INDEX IF NOT EXISTS user_devices_device ON user_devices(device_id);
+
+-- Photos sent with a reported problem, by the winner or the seller.
+CREATE TABLE IF NOT EXISTS dispute_photos (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  dispute_id INTEGER NOT NULL REFERENCES disputes(id),
+  user_id    INTEGER NOT NULL REFERENCES users(id),
+  path       TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS order_events (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   order_id   INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
@@ -375,6 +430,30 @@ const ADDED_COLUMNS: [table: string, column: string, definition: string][] = [
   ["auctions", "size", "TEXT NOT NULL DEFAULT 'medium'"],
   ["auctions", "pickup_city", "TEXT"],
   ["auctions", "pickup_region", "TEXT"],
+  // Strikes for unpaid wins and items never sent. MAX_STRIKES stops bidding and selling.
+  ["users", "strikes", "INTEGER NOT NULL DEFAULT 0"],
+  // Deadlines: the winner must pay by pay_by, the seller have it ready by ship_by.
+  ["orders", "pay_by", "INTEGER"],
+  ["orders", "ship_by", "INTEGER"],
+  ["orders", "ready_at", "INTEGER"],
+  // 0 for the auction winner, 1 when the item was offered to the runner-up after the winner didn't pay.
+  ["orders", "offer_round", "INTEGER NOT NULL DEFAULT 0"],
+  // Optional map pin the winner drops at their address, checked against failed-attempt locations.
+  ["orders", "ship_lat", "REAL"],
+  ["orders", "ship_lng", "REAL"],
+  // A signature delivery needs a handover photo and a Bidwell check before the release clock starts.
+  ["orders", "delivery_photo", "TEXT"],
+  ["orders", "delivery_review", "TEXT"],
+  // Why the item is going back: 'failed_delivery' (3 attempts) or 'dispute' (refund after return).
+  ["orders", "return_kind", "TEXT"],
+  // Bidwell can throw out a failed attempt it doesn't believe.
+  ["delivery_attempts", "voided", "INTEGER NOT NULL DEFAULT 0"],
+  // A payment that succeeded but didn't match the order (e.g. an old checkout link). Bidwell gives it back.
+  ["payments", "mismatch", "INTEGER NOT NULL DEFAULT 0"],
+  // Payouts wait until this time after payout details change.
+  ["payout_accounts", "hold_until", "INTEGER"],
+  // When this session passed the admin text-message check.
+  ["sessions", "admin_ok_at", "INTEGER"],
 ];
 
 function migrate(db: DatabaseSync) {

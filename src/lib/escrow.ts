@@ -10,10 +10,21 @@
 import type { DatabaseSync } from "./db.ts";
 import crypto from "node:crypto";
 import { tx } from "./db.ts";
-import { AuctionError, getOrder, requireOrder, setStatus, type Order, type OrderStatus } from "./auctions.ts";
+import {
+  AuctionError,
+  cancelReleaseReminder,
+  getOrder,
+  payByFrom,
+  requireOrder,
+  setStatus,
+  startReturn,
+  type Order,
+  type OrderStatus,
+} from "./auctions.ts";
+import { notify, notifyPhone } from "./notify.ts";
 import { formatMoney } from "./money.ts";
 import type { PaymentProvider } from "./payments/types.ts";
-import { disputeWindowHours, disputeWindowMs, feePercent, hoursText, MAX_DELIVERY_ATTEMPTS } from "./rules.ts";
+import { feeBase, feePercent, hoursText, MAX_DELIVERY_ATTEMPTS, MAX_STRIKES, paymentDeadlineHours, PAYOUT_HOLD_HOURS, releaseTimeFor } from "./rules.ts";
 
 
 export { feePercent } from "./rules.ts";
@@ -87,6 +98,7 @@ export type PayoutAccount = {
   account_name: string;
   recipient_code: string | null;
   updated_at: number;
+  hold_until: number | null;
 };
 
 function event(db: DatabaseSync, orderId: number, status: string, note: string, now: number) {
@@ -104,14 +116,15 @@ export function acceptItem(db: DatabaseSync, orderId: number, userId: number, no
   if (o.buyer_id !== userId) throw new AuctionError("Only the winner can accept the item.");
   if (o.status !== "delivered" || o.escrow_status !== "held") throw new AuctionError("You can accept the item once it has been delivered.");
   tx(db, () => {
-    db.prepare(`UPDATE orders SET accepted_at = ? WHERE id = ?`).run(now, o.id);
+    db.prepare(`UPDATE orders SET accepted_at = ?, delivery_review = CASE WHEN delivery_review = 'pending' THEN 'approved' ELSE delivery_review END WHERE id = ?`).run(now, o.id);
     release(db, o, now, "Winner confirmed the item is in good condition and as described.");
   });
 }
 
 export function canDispute(o: Order, now = Date.now()): boolean {
   if (o.status === "paid" || o.status === "shipped" || o.status === "returning") return true;
-  return o.status === "delivered" && o.release_at != null && now < o.release_at;
+  // A signature delivery waiting for Bidwell's check has no release time yet: the winner can still report.
+  return o.status === "delivered" && (o.release_at == null || now < o.release_at);
 }
 
 /** The buyer reports a problem. The money is frozen until an admin resolves it. */
@@ -121,7 +134,8 @@ export function openDispute(
   userId: number,
   reason: string,
   details: string,
-  now = Date.now()
+  now = Date.now(),
+  photos: string[] = []
 ): number {
   const o = requireOrder(db, orderId);
   if (o.buyer_id !== userId) throw new AuctionError("Only the winner can report a problem with this order.");
@@ -141,13 +155,36 @@ export function openDispute(
         `INSERT INTO disputes (order_id, opened_by, reason, details, prev_status, created_at) VALUES (?, ?, ?, ?, ?, ?)`
       )
       .run(o.id, userId, reason, details.trim().slice(0, 4000), o.status, now);
+    const id = Number(r.lastInsertRowid);
+    addDisputePhotos(db, id, userId, photos, now);
     db.prepare(`UPDATE orders SET escrow_status = 'frozen' WHERE id = ?`).run(o.id);
     setStatus(db, o.id, "disputed", `Winner reported a problem: ${reason}. Funds are frozen while Bidwell reviews it.`, now);
-    return Number(r.lastInsertRowid);
+    cancelReleaseReminder(db, o, now);
+    notify(db, o.seller_id, `Bidwell: the winner reported a problem with order #${o.id} (${reason}). Reply on the order page. Your payout waits for Bidwell's decision.`, now);
+    return id;
   });
 }
 
-export function respondToDispute(db: DatabaseSync, disputeId: number, userId: number, text: string, now = Date.now()) {
+function addDisputePhotos(db: DatabaseSync, disputeId: number, userId: number, photos: string[], now: number) {
+  for (const path of photos.slice(0, MAX_DISPUTE_PHOTOS)) {
+    db.prepare(`INSERT INTO dispute_photos (dispute_id, user_id, path, created_at) VALUES (?, ?, ?, ?)`).run(disputeId, userId, path, now);
+  }
+}
+
+/** Photos winners and sellers can attach to a reported problem. */
+export const MAX_DISPUTE_PHOTOS = 3;
+
+export function disputePhotos(db: DatabaseSync, disputeId: number) {
+  return db.prepare(`SELECT * FROM dispute_photos WHERE dispute_id = ? ORDER BY id`).all(disputeId) as {
+    id: number;
+    dispute_id: number;
+    user_id: number;
+    path: string;
+    created_at: number;
+  }[];
+}
+
+export function respondToDispute(db: DatabaseSync, disputeId: number, userId: number, text: string, now = Date.now(), photos: string[] = []) {
   const d = getDispute(db, disputeId);
   if (!d) throw new AuctionError("Report not found.");
   const o = requireOrder(db, d.order_id);
@@ -156,15 +193,18 @@ export function respondToDispute(db: DatabaseSync, disputeId: number, userId: nu
   if (!text.trim()) throw new AuctionError("Write your response.");
   tx(db, () => {
     db.prepare(`UPDATE disputes SET seller_response = ? WHERE id = ?`).run(text.trim().slice(0, 4000), d.id);
+    addDisputePhotos(db, d.id, userId, photos, now);
     event(db, o.id, "disputed", "Seller responded to the report.", now);
   });
 }
 
-export type Resolution = "refund" | "release" | "resume";
+export type Resolution = "refund" | "return" | "release" | "resume";
 
 /**
  * An admin settles a dispute:
- * - refund: the buyer gets their money back
+ * - refund: the buyer gets their money back now (e.g. the item never arrived)
+ * - return: a partner collects the item from the buyer and takes it to the seller; the buyer is
+ *   refunded in full once the seller has it back (item not as described, damaged, wrong item)
  * - release: the seller is paid now
  * - resume: the order carries on from where it was (e.g. a late parcel that is still coming)
  * The caller must check the user is an admin.
@@ -175,7 +215,8 @@ export function resolveDispute(
   adminId: number,
   outcome: Resolution,
   note: string,
-  now = Date.now()
+  now = Date.now(),
+  courierId?: number
 ) {
   const d = getDispute(db, disputeId);
   if (!d) throw new AuctionError("Report not found.");
@@ -183,7 +224,7 @@ export function resolveDispute(
   if (!note.trim()) throw new AuctionError("Add a note explaining the decision. Both sides will see it.");
   const o = requireOrder(db, d.order_id);
   tx(db, () => {
-    const status = outcome === "refund" ? "refunded" : outcome === "release" ? "released" : "resumed";
+    const status = outcome === "refund" || outcome === "return" ? "refunded" : outcome === "release" ? "released" : "resumed";
     db.prepare(`UPDATE disputes SET status = ?, admin_note = ?, resolved_by = ?, resolved_at = ? WHERE id = ?`).run(
       status,
       note.trim(),
@@ -193,13 +234,24 @@ export function resolveDispute(
     );
     if (outcome === "refund") {
       startRefund(db, o, now, `Bidwell resolved the report in the winner's favour: ${note.trim()}`);
+    } else if (outcome === "return") {
+      if (!o.delivered_at) throw new AuctionError("The item hasn't been delivered, so there's nothing to collect. Refund instead.");
+      startReturn(
+        db,
+        o,
+        "dispute",
+        now,
+        `Bidwell resolved the report in the winner's favour: ${note.trim()} A delivery partner will collect the item from the winner and return it to the seller. The winner is refunded in full once the seller has it back.`,
+        courierId
+      );
+      notify(db, o.buyer_id, `Bidwell: your report on order #${o.id} was upheld. A rider will collect the item. You're refunded in full once the seller has it back.`, now);
     } else if (outcome === "release") {
       release(db, o, now, `Bidwell resolved the report in the seller's favour: ${note.trim()}`);
     } else {
       if (d.prev_status === "delivered") {
         // Give the buyer a fresh window, since their earlier one was interrupted.
         db.prepare(`UPDATE orders SET escrow_status = 'held', release_at = ? WHERE id = ?`).run(
-          now + disputeWindowMs(),
+          releaseTimeFor(now, o.auction_category),
           o.id
         );
       } else {
@@ -220,15 +272,22 @@ export function disputesForOrder(db: DatabaseSync, orderId: number): Dispute[] {
 
 /* --------------------------- Releasing and refunding --------------------------- */
 
+type SplitInput = Pick<Order, "amount_cents" | "total_cents" | "delivery_fee_cents">;
+
+/** Bidwell's fee on an order: a percent of the winning bid, or of the whole total if FEE_BASE=total. */
+export function orderFee(o: SplitInput): number {
+  return feeFor(feeBase() === "total" ? o.total_cents : o.amount_cents);
+}
+
 /** How the winner's payment splits when the sale completes. */
-export function saleSplit(o: Pick<Order, "total_cents" | "delivery_fee_cents">) {
-  const fee = feeFor(o.total_cents);
+export function saleSplit(o: SplitInput) {
+  const fee = orderFee(o);
   return { total: o.total_cents, fee, delivery: o.delivery_fee_cents, seller: o.total_cents - fee - o.delivery_fee_cents };
 }
 
 /** How much the winner gets back after a failed delivery: the total less the fee and delivery both ways. */
-export function failedDeliverySplit(o: Pick<Order, "total_cents" | "delivery_fee_cents" | "return_fee_cents">) {
-  const fee = feeFor(o.total_cents);
+export function failedDeliverySplit(o: SplitInput & Pick<Order, "return_fee_cents">) {
+  const fee = orderFee(o);
   const refund = Math.max(0, o.total_cents - fee - o.delivery_fee_cents - o.return_fee_cents);
   return { total: o.total_cents, fee, delivery: o.delivery_fee_cents, returnFee: o.return_fee_cents, refund };
 }
@@ -237,6 +296,8 @@ function release(db: DatabaseSync, o: Order, now: number, why: string) {
   const split = saleSplit(o);
   const acct = getPayoutAccount(db, o.seller_id);
   db.prepare(`UPDATE orders SET escrow_status = 'released' WHERE id = ?`).run(o.id);
+  cancelReleaseReminder(db, o, now);
+  notify(db, o.seller_id, `Bidwell: ${formatMoney(split.seller)} for order #${o.id} is released to you.`, now);
   db.prepare(
     `INSERT OR IGNORE INTO payouts (order_id, seller_id, gross_cents, fee_cents, delivery_fee_cents, amount_cents, currency, status, reference, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -267,6 +328,8 @@ function startRefund(db: DatabaseSync, o: Order, now: number, why: string, amoun
     .prepare(`SELECT reference, provider FROM payments WHERE order_id = ? AND status = 'success' ORDER BY id DESC LIMIT 1`)
     .get(o.id) as { reference: string; provider: string } | undefined;
   db.prepare(`UPDATE orders SET escrow_status = 'refunded' WHERE id = ?`).run(o.id);
+  cancelReleaseReminder(db, o, now);
+  notify(db, o.buyer_id, `Bidwell: ${formatMoney(amountCents)} is being refunded to you for order #${o.id}.`, now);
   db.prepare(
     `INSERT OR IGNORE INTO refunds (order_id, payment_reference, provider, amount_cents, currency, status, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
@@ -280,10 +343,17 @@ function startRefund(db: DatabaseSync, o: Order, now: number, why: string, amoun
   );
 }
 
-/** After a failed delivery the item is back with the seller: refund the winner what's left. */
+/**
+ * The item is back with the seller. After a failed delivery the winner gets back what's left
+ * after the fee and delivery both ways; after an upheld problem report they get everything back.
+ */
 export function settleReturnedOrder(db: DatabaseSync, orderId: number, now = Date.now()) {
   const o = requireOrder(db, orderId);
-  if (o.status !== "returned" || o.escrow_status !== "held") return;
+  if (o.status !== "returned" || !["held", "frozen"].includes(o.escrow_status)) return;
+  if (o.return_kind === "dispute") {
+    tx(db, () => startRefund(db, o, now, "The seller has the item back after the upheld report.", o.total_cents));
+    return;
+  }
   const s = failedDeliverySplit(o);
   tx(db, () =>
     startRefund(
@@ -315,13 +385,118 @@ export function runEscrowTimers(db: DatabaseSync, now = Date.now()): { released:
     tx(db, () => {
       const o = getOrder(db, id);
       if (o?.status === "delivered" && o.escrow_status === "held")
-        release(db, o, now, `No problem was reported within ${hoursText(disputeWindowHours())} of delivery.`);
+        release(db, o, now, "No problem was reported in the check period after delivery.");
     });
   }
   // Items handed back to the seller after failed deliveries: refund the winner what's left.
-  const returned = db.prepare(`SELECT id FROM orders WHERE status = 'returned' AND escrow_status = 'held'`).all() as { id: number }[];
+  const returned = db.prepare(`SELECT id FROM orders WHERE status = 'returned' AND escrow_status IN ('held','frozen')`).all() as { id: number }[];
   for (const { id } of returned) settleReturnedOrder(db, id, now);
-  return { released: due.length };
+  const deadlines = runOrderDeadlines(db, now);
+  return { released: due.length, ...deadlines };
+}
+
+/* -------------------------------- Deadlines -------------------------------- */
+
+/** Adds a strike. At MAX_STRIKES the member can no longer bid or sell. */
+export function addStrike(db: DatabaseSync, userId: number, why: string, now = Date.now()) {
+  db.prepare(`UPDATE users SET strikes = strikes + 1 WHERE id = ?`).run(userId);
+  const { strikes } = db.prepare(`SELECT strikes FROM users WHERE id = ?`).get(userId) as { strikes: number };
+  notify(
+    db,
+    userId,
+    strikes >= MAX_STRIKES
+      ? `Bidwell: ${why} You now have ${strikes} strikes, so your account can't bid or sell. Contact Bidwell.`
+      : `Bidwell: ${why} That's a strike (${strikes} of ${MAX_STRIKES}). At ${MAX_STRIKES} your account can't bid or sell.`,
+    now
+  );
+}
+
+export function clearStrikes(db: DatabaseSync, userId: number) {
+  db.prepare(`UPDATE users SET strikes = 0 WHERE id = ?`).run(userId);
+}
+
+/** The next-highest bidder who isn't the current winner, at their own highest bid. */
+function runnerUp(db: DatabaseSync, auctionId: number, excludeUserId: number) {
+  return db
+    .prepare(
+      `SELECT b.user_id, MAX(b.amount_cents) AS amount_cents FROM bids b JOIN users u ON u.id = b.user_id
+       WHERE b.auction_id = ? AND b.user_id <> ? AND u.strikes < ? GROUP BY b.user_id ORDER BY amount_cents DESC, MIN(b.id) ASC LIMIT 1`
+    )
+    .get(auctionId, excludeUserId, MAX_STRIKES) as { user_id: number; amount_cents: number } | undefined;
+}
+
+/**
+ * Deadlines that keep orders moving:
+ * - A winner who hasn't paid by the deadline gets a strike, and the item is offered once to the
+ *   next-highest bidder at their own bid. If there's nobody, or they don't pay either, the order
+ *   is cancelled.
+ * - A seller who hasn't had the item ready for collection by the deadline gets a strike and the
+ *   winner is refunded in full.
+ */
+export function runOrderDeadlines(db: DatabaseSync, now = Date.now()) {
+  const pay = db.prepare(`SELECT id FROM orders WHERE status IN ('awaiting_address','awaiting_payment') AND COALESCE(pay_by, created_at + ?) <= ?`).all(
+    payByFrom(0),
+    now
+  ) as { id: number }[];
+  let lapsed = 0;
+  for (const { id } of pay) {
+    tx(db, () => {
+      const o = getOrder(db, id);
+      if (!o || !["awaiting_address", "awaiting_payment"].includes(o.status)) return;
+      lapsed++;
+      db.prepare(`UPDATE payments SET status = 'failed', updated_at = ? WHERE order_id = ? AND status = 'pending'`).run(now, o.id);
+      if (o.offer_round === 0) addStrike(db, o.buyer_id, `you didn't pay for "${o.auction_title}" in time.`, now);
+      const next = o.offer_round === 0 ? runnerUp(db, o.auction_id, o.buyer_id) : undefined;
+      if (next) {
+        db.prepare(
+          `UPDATE orders SET buyer_id = ?, amount_cents = ?, total_cents = ?, delivery_fee_cents = 0, return_fee_cents = 0, offer_round = 1, pay_by = ?,
+             ship_name = NULL, ship_phone = NULL, ship_line1 = NULL, ship_line2 = NULL, ship_city = NULL, ship_region = NULL, ship_postal = NULL,
+             ship_country = NULL, ship_lat = NULL, ship_lng = NULL WHERE id = ?`
+        ).run(next.user_id, next.amount_cents, next.amount_cents, payByFrom(now), o.id);
+        db.prepare(`UPDATE auctions SET winner_id = ? WHERE id = ?`).run(next.user_id, o.auction_id);
+        setStatus(
+          db,
+          o.id,
+          "awaiting_address",
+          `The winner didn't pay in time. Offered to the next-highest bidder at their bid of ${formatMoney(next.amount_cents)}.`,
+          now
+        );
+        notify(
+          db,
+          next.user_id,
+          `Bidwell: the winner of "${o.auction_title}" didn't pay. It's yours for your bid of ${formatMoney(next.amount_cents)} if you pay within ${hoursText(paymentDeadlineHours())} (order #${o.id}). You can decline with no penalty.`,
+          now
+        );
+      } else {
+        setStatus(db, o.id, "cancelled", o.offer_round === 0 ? "The winner didn't pay in time and there was no other bidder." : "The second-chance offer wasn't taken up in time.", now);
+        notify(db, o.seller_id, `Bidwell: order #${o.id} ("${o.auction_title}") was cancelled because it wasn't paid. You can list it again.`, now);
+      }
+    });
+  }
+  const ship = db.prepare(`SELECT id FROM orders WHERE status = 'paid' AND ready_at IS NULL AND ship_by IS NOT NULL AND ship_by <= ?`).all(now) as {
+    id: number;
+  }[];
+  for (const { id } of ship) {
+    tx(db, () => {
+      const o = getOrder(db, id);
+      if (!o || o.status !== "paid" || o.ready_at) return;
+      addStrike(db, o.seller_id, `order #${o.id} wasn't ready for collection in time, so the winner is being refunded.`, now);
+      startRefund(db, o, now, "The seller didn't have the item ready for collection in time.");
+    });
+  }
+  return { lapsed, notShipped: ship.length };
+}
+
+/** A runner-up who was offered the item turns it down. No strike. */
+export function declineSecondChance(db: DatabaseSync, orderId: number, userId: number, now = Date.now()) {
+  const o = requireOrder(db, orderId);
+  if (o.buyer_id !== userId || o.offer_round !== 1 || !["awaiting_address", "awaiting_payment"].includes(o.status))
+    throw new AuctionError("There's no offer to decline on this order.");
+  tx(db, () => {
+    db.prepare(`UPDATE payments SET status = 'failed', updated_at = ? WHERE order_id = ? AND status = 'pending'`).run(now, o.id);
+    setStatus(db, o.id, "cancelled", "The next-highest bidder declined the offer.", now);
+    notify(db, o.seller_id, `Bidwell: order #${o.id} ("${o.auction_title}") was cancelled. The runner-up declined. You can list it again.`, now);
+  });
 }
 
 /* ---------------------------------- Payouts --------------------------------- */
@@ -342,14 +517,23 @@ export function savePayoutAccount(
   if (!input.bankCode) throw new AuctionError(input.method === "bank" ? "Choose your bank." : "Choose your mobile money network.");
   if (!/^\d{6,20}$/.test(num)) throw new AuctionError("Enter a valid account or phone number (digits only).");
   if (!input.accountName.trim()) throw new AuctionError("Enter the name on the account.");
+  const before = getPayoutAccount(db, userId);
+  const changed = before && (before.account_number !== num || before.bank_code !== input.bankCode);
   tx(db, () => {
     db.prepare(
-      `INSERT INTO payout_accounts (user_id, method, bank_code, bank_name, account_number, account_name, recipient_code, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
+      `INSERT INTO payout_accounts (user_id, method, bank_code, bank_name, account_number, account_name, recipient_code, updated_at, hold_until)
+       VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL)
        ON CONFLICT(user_id) DO UPDATE SET method = excluded.method, bank_code = excluded.bank_code,
          bank_name = excluded.bank_name, account_number = excluded.account_number,
-         account_name = excluded.account_name, recipient_code = NULL, updated_at = excluded.updated_at`
+         account_name = excluded.account_name, recipient_code = NULL, updated_at = excluded.updated_at, hold_until = excluded.hold_until`
     ).run(userId, input.method, input.bankCode, input.bankName, num, input.accountName.trim(), now);
+    if (changed) {
+      // Changing where money goes is what someone who broke into the account would do: wait, and tell the owner.
+      db.prepare(`UPDATE payout_accounts SET hold_until = ? WHERE user_id = ?`).run(now + PAYOUT_HOLD_HOURS * 3_600_000, userId);
+      const msg = `Bidwell: payouts for this account now go to ${input.bankName} ending ${num.slice(-4)}. They wait ${hoursText(PAYOUT_HOLD_HOURS)} first. If this wasn't you, contact Bidwell now.`;
+      notify(db, userId, msg, now);
+      if (before.method === "mobile_money") notifyPhone(db, before.account_number, msg, now);
+    }
     db.prepare(
       `UPDATE payouts SET status = 'pending', failure_reason = NULL, updated_at = ? WHERE seller_id = ? AND status IN ('waiting_details', 'failed')`
     ).run(now, userId);
@@ -389,7 +573,12 @@ export function getRefundForOrder(db: DatabaseSync, orderId: number): Refund | u
  */
 export async function processPayouts(db: DatabaseSync, provider: PaymentProvider | undefined, now = Date.now()) {
   if (!provider?.payouts) return { sent: 0, failed: 0 };
-  const queued = db.prepare(`SELECT id FROM payouts WHERE status = 'pending' ORDER BY id`).all() as { id: number }[];
+  const queued = db
+    .prepare(
+      `SELECT p.id FROM payouts p LEFT JOIN payout_accounts a ON a.user_id = p.seller_id
+       WHERE p.status = 'pending' AND COALESCE(a.hold_until, 0) <= ? ORDER BY p.id`
+    )
+    .all(now) as { id: number }[];
   let sent = 0;
   let failed = 0;
   for (const { id } of queued) {
@@ -512,17 +701,44 @@ export function markRefundDoneManually(db: DatabaseSync, refundId: number, now =
 
 /* ----------------------------------- Admin ---------------------------------- */
 
-export function isAdminEmail(email: string): boolean {
-  return (process.env.ADMIN_EMAILS ?? "")
+const envList = (name: string) =>
+  (process.env[name] ?? "")
     .split(",")
     .map((s) => s.trim().toLowerCase())
-    .filter(Boolean)
-    .includes(email.toLowerCase());
+    .filter(Boolean);
+
+export function isAdminEmail(email: string): boolean {
+  return envList("ADMIN_EMAILS").includes(email.toLowerCase());
+}
+
+/**
+ * An admin's email must be in ADMIN_EMAILS and, when ADMIN_PHONES is set, their verified phone
+ * must be in it too. Bidwell doesn't confirm email addresses, so a phone proven by text message
+ * is what stops someone signing up with an admin's email before they do.
+ */
+export function isAdminUser(u: { email: string; phone?: string | null; phone_verified_at?: number | null }): boolean {
+  if (!isAdminEmail(u.email)) return false;
+  const phones = envList("ADMIN_PHONES").map((p) => p.replace(/[^\d+]/g, "").replace(/^0/, "+233"));
+  if (phones.length === 0) return process.env.LIVE_MODE !== "1";
+  return !!u.phone && !!u.phone_verified_at && phones.includes(u.phone);
+}
+
+/** Admin is set up the weak way (email only), so the admin page shows a warning. */
+export function adminPhonesMissing(): boolean {
+  return envList("ADMIN_PHONES").length === 0;
 }
 
 function returnedFees(db: DatabaseSync): number {
-  const rows = db.prepare(`SELECT total_cents FROM orders WHERE returned_at IS NOT NULL AND status = 'refunded'`).all() as { total_cents: number }[];
-  return rows.reduce((s, r) => s + feeFor(r.total_cents), 0);
+  const rows = db
+    .prepare(`SELECT amount_cents, total_cents, delivery_fee_cents FROM orders WHERE returned_at IS NOT NULL AND status = 'refunded' AND COALESCE(return_kind, 'failed_delivery') = 'failed_delivery'`)
+    .all() as { amount_cents: number; total_cents: number; delivery_fee_cents: number }[];
+  return rows.reduce((s, r) => s + orderFee(r), 0);
+}
+
+/** Paystack's charge, in percent, used to estimate what payments cost Bidwell. Paystack keeps it even on refunds. */
+export function processingPercent(): number {
+  const n = Number(process.env.PROCESSING_FEE_PERCENT ?? 1.95);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
 }
 
 export function adminOverview(db: DatabaseSync) {
@@ -534,6 +750,8 @@ export function adminOverview(db: DatabaseSync) {
     owedCents: sum(`SELECT SUM(amount_cents) AS n FROM payouts WHERE status IN ('waiting_details','pending','processing','failed')`),
     feesCents: sum(`SELECT SUM(fee_cents) AS n FROM payouts`) + returnedFees(db),
     openDisputes: sum(`SELECT COUNT(*) AS n FROM disputes WHERE status = 'open'`),
+    processingCents: Math.round((sum(`SELECT SUM(amount_cents) AS n FROM payments WHERE status = 'success'`) * processingPercent()) / 100),
+    toGiveBackCents: sum(`SELECT SUM(amount_cents) AS n FROM payments WHERE mismatch = 1`),
   };
 }
 
@@ -545,10 +763,10 @@ const ORDER_JOIN = `JOIN orders o ON o.id = x.order_id JOIN auctions a ON a.id =
 export function adminDisputes(db: DatabaseSync, which: "open" | "closed") {
   return db
     .prepare(
-      `SELECT x.*, ${ORDER_COLS} FROM disputes x ${ORDER_JOIN}
+      `SELECT x.*, ${ORDER_COLS}, (SELECT COUNT(*) FROM disputes y WHERE y.opened_by = x.opened_by) AS buyer_reports FROM disputes x ${ORDER_JOIN}
        WHERE x.status ${which === "open" ? "= 'open'" : "<> 'open'"} ORDER BY x.id ${which === "open" ? "ASC" : "DESC"} LIMIT 100`
     )
-    .all() as (Dispute & { amount_cents: number; auction_title: string; buyer_name: string; seller_name: string })[];
+    .all() as (Dispute & { amount_cents: number; auction_title: string; buyer_name: string; seller_name: string; buyer_reports: number })[];
 }
 
 export function adminHeldOrders(db: DatabaseSync) {
@@ -590,4 +808,54 @@ export function adminRefunds(db: DatabaseSync) {
        ORDER BY CASE x.status WHEN 'failed' THEN 0 WHEN 'manual' THEN 1 ELSE 2 END, x.id DESC LIMIT 200`
     )
     .all() as (Refund & { auction_title: string; buyer_name: string })[];
+}
+
+/* ------------------------------ Admin work queues ------------------------------ */
+
+/** Paid orders whose seller has the item ready (or not yet), waiting for Bidwell to assign a partner. */
+export function adminToAssign(db: DatabaseSync) {
+  return db
+    .prepare(
+      `SELECT o.id, o.ready_at, o.ship_by, a.title AS auction_title, a.pickup_city, a.pickup_region, o.ship_city, o.ship_region, se.name AS seller_name
+       FROM orders o JOIN auctions a ON a.id = o.auction_id JOIN users se ON se.id = o.seller_id
+       WHERE o.status = 'paid' ORDER BY o.ready_at IS NULL, o.ready_at, o.id`
+    )
+    .all() as { id: number; ready_at: number | null; ship_by: number | null; auction_title: string; pickup_city: string | null; pickup_region: string | null; ship_city: string | null; ship_region: string | null; seller_name: string }[];
+}
+
+/** Signature deliveries waiting for a check, and orders with every failed attempt recorded. */
+export function adminDeliveryChecks(db: DatabaseSync) {
+  const signatures = db
+    .prepare(
+      `SELECT o.id, a.title AS auction_title, o.carrier, o.delivered_at FROM orders o JOIN auctions a ON a.id = o.auction_id
+       WHERE o.status = 'delivered' AND o.delivery_review = 'pending' ORDER BY o.delivered_at`
+    )
+    .all() as { id: number; auction_title: string; carrier: string; delivered_at: number }[];
+  const failed = db
+    .prepare(
+      `SELECT o.id, a.title AS auction_title, o.carrier FROM orders o JOIN auctions a ON a.id = o.auction_id
+       WHERE o.status = 'shipped' AND (SELECT COUNT(*) FROM delivery_attempts d WHERE d.order_id = o.id AND d.voided = 0) >= ?`
+    )
+    .all(MAX_DELIVERY_ATTEMPTS) as { id: number; auction_title: string; carrier: string }[];
+  return { signatures, failed };
+}
+
+/** Payments that arrived but didn't count (cancelled checkout or wrong amount). Bidwell refunds them in Paystack. */
+export function adminMismatchedPayments(db: DatabaseSync) {
+  return db
+    .prepare(
+      `SELECT p.*, a.title AS auction_title, u.name AS buyer_name FROM payments p JOIN orders o ON o.id = p.order_id
+       JOIN auctions a ON a.id = o.auction_id JOIN users u ON u.id = o.buyer_id WHERE p.mismatch = 1 ORDER BY p.id DESC LIMIT 100`
+    )
+    .all() as { id: number; order_id: number; reference: string; amount_cents: number; provider: string; auction_title: string; buyer_name: string; updated_at: number }[];
+}
+
+/** Members with strikes. */
+export function adminStruck(db: DatabaseSync) {
+  return db.prepare(`SELECT id, name, email, strikes FROM users WHERE strikes > 0 ORDER BY strikes DESC, id`).all() as {
+    id: number;
+    name: string;
+    email: string;
+    strikes: number;
+  }[];
 }

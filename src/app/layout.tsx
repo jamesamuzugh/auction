@@ -4,6 +4,7 @@ import { Bricolage_Grotesque, Plus_Jakarta_Sans } from "next/font/google";
 import "./globals.css";
 import { currentUser } from "@/lib/server.ts";
 import { logoutAction } from "./actions.ts";
+import { testMode } from "@/lib/config.ts";
 
 export const metadata: Metadata = {
   title: "Bidwell · Auctions for pre-loved goods",
@@ -20,6 +21,11 @@ export default async function RootLayout({ children }: { children: React.ReactNo
   return (
     <html lang="en" className={`${display.variable} ${body.variable}`}>
       <body>
+        {testMode() && (
+          <div className="msg note" style={{ borderRadius: 0, textAlign: "center", margin: 0 }}>
+            Test mode: payments are pretend and text-message codes show on screen. No real money moves.
+          </div>
+        )}
         <header className="site">
           <div className="container">
             <Link href="/" className="brand" aria-label="Bidwell home">

@@ -1,6 +1,7 @@
 import { notFound } from "next/navigation";
 import { db, requireUser } from "@/lib/server.ts";
-import { deliveriesForPartner, deliveryAttempts, MAX_CODE_ATTEMPTS } from "@/lib/auctions.ts";
+import { deliveriesForPartner, deliveryAttempts, MAX_CODE_ATTEMPTS, MAX_DELIVERY_ATTEMPTS } from "@/lib/auctions.ts";
+import { hoursText, MIN_HOURS_BETWEEN_ATTEMPTS } from "@/lib/rules.ts";
 import { ORDER_LABEL, dateTime } from "@/lib/format.ts";
 import DeliverForm, { FailedAttemptForm } from "@/components/DeliverForm.tsx";
 
@@ -20,16 +21,22 @@ export default async function Deliveries() {
       <div>
         <h1>Deliveries</h1>
         <p className="muted" style={{ margin: 0 }}>
-          {me.company ?? me.name} · Confirm each handover with the winner&apos;s 6-digit delivery code or their signature. The seller
-          is paid only after this.
+          {me.company ?? me.name} · Confirm each handover with the winner&apos;s 6-digit delivery code. Use a signature only if the code
+          really can&apos;t be given: it needs a photo of the handover and Bidwell checks it before the seller is paid.
         </p>
       </div>
       {returning.map((o) => (
         <div key={o.id} className="card pad dispute open" style={{ display: "grid", gap: 12 }}>
           <div className="spread">
             <h2 style={{ margin: 0 }}>Return to seller: order #{o.id}, {o.auction_title}</h2>
-            <span className="pill err">3 failed attempts</span>
+            <span className="pill err">{o.return_kind === "dispute" ? "Upheld report" : "Failed delivery"}</span>
           </div>
+          {o.return_kind === "dispute" && (
+            <address style={{ fontStyle: "normal" }}>
+              First collect it from <strong>{o.ship_name}</strong> · {o.ship_phone}<br />
+              {o.ship_line1}{o.ship_line2 && <>, {o.ship_line2}</>}, {o.ship_city}, {o.ship_region}
+            </address>
+          )}
           <div>Take it back to <strong>{o.seller_name}</strong>. Ask them for their 6-digit return code, or for their signature.</div>
           <DeliverForm orderId={o.id} codeLocked={o.delivery_code_attempts >= MAX_CODE_ATTEMPTS} mode="return" />
         </div>
@@ -48,7 +55,9 @@ export default async function Deliveries() {
           </address>
           <div className="small muted">Picked up from {o.seller_name} · {o.shipped_at && dateTime(o.shipped_at)}</div>
           {(() => {
-            const tries = deliveryAttempts(d, o.id);
+            const tries = deliveryAttempts(d, o.id).filter((t) => !t.voided);
+            if (tries.length >= MAX_DELIVERY_ATTEMPTS)
+              return <div className="msg note">All {MAX_DELIVERY_ATTEMPTS} attempts are recorded. Keep the item safe: Bidwell is checking them and will tell you whether to return it or try again.</div>;
             return (
               <>
                 {tries.length > 0 && (
@@ -61,7 +70,7 @@ export default async function Deliveries() {
                 <DeliverForm orderId={o.id} codeLocked={o.delivery_code_attempts >= MAX_CODE_ATTEMPTS} />
                 <details>
                   <summary className="small"><strong>Couldn&apos;t deliver?</strong> Record a failed attempt</summary>
-                  <div style={{ marginTop: 12 }}><FailedAttemptForm orderId={o.id} attempt={tries.length + 1} /></div>
+                  <div style={{ marginTop: 12 }}><FailedAttemptForm orderId={o.id} attempt={tries.length + 1} max={MAX_DELIVERY_ATTEMPTS} gapText={hoursText(MIN_HOURS_BETWEEN_ATTEMPTS)} /></div>
                 </details>
               </>
             );
