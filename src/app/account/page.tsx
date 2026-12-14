@@ -23,7 +23,7 @@ export default async function Account() {
 
   return (
     <>
-      <h1>Hi, {me.name}</h1>
+      <h1>Hi, {me.name} 👋</h1>
       <div className="spread">
         <p className="muted" style={{ margin: 0 }}>{me.email}</p>
         <Link href="/account/payouts" className="btn">Payouts and payout details</Link>

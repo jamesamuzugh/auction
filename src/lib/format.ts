@@ -42,3 +42,23 @@ export const ORDER_LABEL: Record<string, string> = {
   refunded: "Refunded to the winner",
   cancelled: "Cancelled",
 };
+
+const CATEGORY_EMOJI: Record<string, string> = {
+  Electronics: "🎧",
+  "Phones & Tablets": "📱",
+  Computers: "💻",
+  Furniture: "🪑",
+  "Home & Kitchen": "🍳",
+  Fashion: "🧥",
+  "Vehicles & Parts": "🚗",
+  Books: "📚",
+  "Sports & Outdoors": "🚲",
+  "Toys & Games": "🎮",
+  Collectibles: "🏆",
+  Other: "📦",
+};
+
+/** A friendly picture for a category, used on chips and as the stand-in when a listing has no photo. */
+export function categoryEmoji(category: string): string {
+  return CATEGORY_EMOJI[category] ?? "📦";
+}

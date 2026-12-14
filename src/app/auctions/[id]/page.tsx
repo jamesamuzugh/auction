@@ -3,7 +3,7 @@ import { db, currentUser } from "@/lib/server.ts";
 import { getAuction, getOrderForAuction, listBids } from "@/lib/auctions.ts";
 import { snapshot } from "@/lib/snapshot.ts";
 import { formatMoney } from "@/lib/money.ts";
-import { dateTime } from "@/lib/format.ts";
+import { categoryEmoji, dateTime } from "@/lib/format.ts";
 import { cancelAuctionAction } from "@/app/actions.ts";
 import BidPanel from "@/components/BidPanel.tsx";
 import { verificationFor } from "@/lib/verify.ts";
@@ -26,13 +26,16 @@ export default async function AuctionPage({ params }: { params: Promise<{ id: st
 
   return (
     <div className="detail">
-      <div>
+      <div className="detail-top">
         <div className="photo">
           {a.image_path ? (
             // eslint-disable-next-line @next/next/no-img-element
             <img src={a.image_path} alt={a.title} />
           ) : (
-            <div className="thumb empty">No photo</div>
+            <div className="thumb empty">
+              <span className="emoji" aria-hidden="true">{categoryEmoji(a.category)}</span>
+              No photo yet
+            </div>
           )}
         </div>
         <h1 style={{ marginTop: 18 }}>{a.title}</h1>
@@ -43,6 +46,8 @@ export default async function AuctionPage({ params }: { params: Promise<{ id: st
           <span>Sold by {a.seller_name}</span>
           {sellerVerified && <span className="pill ok" title="Phone and ID checked by Bidwell">Verified seller</span>}
         </div>
+      </div>
+      <div className="detail-info">
         <h2>About this item</h2>
         <p style={{ whiteSpace: "pre-wrap" }}>{a.description}</p>
         <h2>Auction terms</h2>

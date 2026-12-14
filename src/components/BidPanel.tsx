@@ -57,16 +57,19 @@ export default function BidPanel({
 
   const open = s.status === "active" && s.ends_at > Date.now() - 1000;
   const price = s.current_bid_cents ?? s.starting_bid_cents;
+  // Animate the price when a new bid comes in, but not on first load.
+  const firstPrice = useRef(price);
+  const bumped = price !== firstPrice.current;
 
   return (
     <div className="card pad bidpanel">
       <div className="spread">
         <div className="stat">
           <span className="k">{s.bid_count ? "Current bid" : "Starting bid"}</span>
-          <span className="price" style={{ fontSize: 30 }}>{formatMoney(price)}</span>
+          <span className={`price${bumped ? " bump" : ""}`} key={price}>{formatMoney(price)}</span>
         </div>
         <div className="stat" style={{ textAlign: "right" }}>
-          <span className="k">{open ? "Time left" : "Status"}</span>
+          <span className="k">{open ? <span className="live">Time left</span> : "Status"}</span>
           {open ? <Countdown endsAt={s.ends_at} refreshOnEnd /> : <strong>{s.status === "cancelled" ? "Cancelled" : "Closed"}</strong>}
         </div>
       </div>
@@ -78,8 +81,8 @@ export default function BidPanel({
       {open && s.leading && <div className="msg ok">You're the highest bidder.</div>}
 
       {open && !isSeller && signedIn && !verified && !s.leading && (
-        <div className="stack" style={{ display: "grid", gap: 10 }}>
-          <div className="msg" style={{ background: "var(--bg)" }}>
+        <div className="stack">
+          <div className="msg note">
             To keep auctions safe, every bidder confirms their phone number and ID once before bidding.
           </div>
           <Link className="btn primary" href={`/account/verify?next=/auctions/${s.id}`}>Verify your account to bid</Link>
@@ -120,10 +123,10 @@ export default function BidPanel({
           Sign in to bid
         </Link>
       )}
-      {open && isSeller && <div className="msg" style={{ background: "var(--bg)" }}>This is your listing.</div>}
+      {open && isSeller && <div className="msg note">This is your listing.</div>}
 
       {!open && s.status === "ended" && (
-        <div className="stack" style={{ display: "grid", gap: 10 }}>
+        <div className="stack">
           {s.bid_count === 0 ? (
             <div className="muted">This auction ended with no bids.</div>
           ) : s.winner_is_me ? (
@@ -151,7 +154,7 @@ export default function BidPanel({
       )}
 
       <div>
-        <h2 style={{ margin: "8px 0 6px", fontSize: 16 }}>Bid history</h2>
+        <h2>Bid history</h2>
         {s.bids.length === 0 ? (
           <div className="small muted">No bids yet. Be the first.</div>
         ) : (
