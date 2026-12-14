@@ -26,7 +26,8 @@ const user = (email: string, name: string) => {
 const seller = user("seller@example.com", "Ama Seller");
 const buyer = user("buyer@example.com", "Kofi Buyer");
 const other = user("bidder@example.com", "Esi Bidder");
-user("admin@example.com", "Bidwell Admin"); // add admin@example.com to ADMIN_EMAILS
+const admin = user("admin@example.com", "Bidwell Admin"); // add admin@example.com to ADMIN_EMAILS
+markVerifiedForTesting(db, admin.id, "+233241000009"); // admins need a confirmed email and phone
 const rider = user("rider@example.com", "Kwame Rider");
 addDeliveryPartner(db, "rider@example.com", "Speedaf Express");
 user("new@example.com", "Yaw New"); // not verified, to try the phone and ID steps

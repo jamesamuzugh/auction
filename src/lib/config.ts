@@ -4,10 +4,11 @@
  * happen quietly.
  */
 
-/** True while the site uses pretend payments or shows text-message codes on screen. */
+/** True while the site uses pretend payments or shows text-message codes or email links on screen. */
 export function testMode(): boolean {
   const sms = process.env.SMS_PROVIDER ?? "";
-  return process.env.PAYMENTS_DEMO === "1" || sms === "demo" || (!sms && process.env.NODE_ENV !== "production");
+  const email = process.env.EMAIL_PROVIDER ?? "";
+  return process.env.PAYMENTS_DEMO === "1" || sms === "demo" || (!sms && process.env.NODE_ENV !== "production") || email !== "smtp";
 }
 
 /** What's wrong with the setup for real money, or an empty list. */
@@ -21,6 +22,8 @@ export function liveProblems(env: NodeJS.ProcessEnv = process.env): string[] {
   } else if (sms === "arkesel") {
     if (!env.ARKESEL_API_KEY) out.push("ARKESEL_API_KEY must be set");
   } else out.push("SMS_PROVIDER must be hubtel or arkesel (demo shows codes on screen)");
+  if (env.EMAIL_PROVIDER !== "smtp") out.push("EMAIL_PROVIDER must be smtp (demo shows confirm links on screen)");
+  else if (!env.SMTP_HOST || !env.SMTP_USER || !env.SMTP_PASS) out.push("SMTP_HOST, SMTP_USER and SMTP_PASS must be set");
   if ((env.CRON_SECRET ?? "").length < 16) out.push("CRON_SECRET must be at least 16 characters");
   if (!(env.ADMIN_EMAILS ?? "").trim()) out.push("ADMIN_EMAILS must be set");
   if (!(env.ADMIN_PHONES ?? "").trim()) out.push("ADMIN_PHONES must be set (each admin's phone, checked by text message)");

@@ -2,7 +2,7 @@ import Link from "next/link";
 import { db, moveMoney, requireUser } from "@/lib/server.ts";
 import { CURRENCY, formatMoney } from "@/lib/money.ts";
 import { dateTime } from "@/lib/format.ts";
-import { feePercent, getPayoutAccount, heldForSeller, payoutsForSeller } from "@/lib/escrow.ts";
+import { chargesOwed, feePercent, getPayoutAccount, heldForSeller, payoutsForSeller } from "@/lib/escrow.ts";
 import { payoutProvider } from "@/lib/payments/index.ts";
 import { demo } from "@/lib/payments/demo.ts";
 import PayoutForm from "@/components/PayoutForm.tsx";
@@ -51,6 +51,12 @@ export default async function Payouts() {
           the winning bid) and the delivery fee. After you change your payout details, payouts wait a day for your safety. <Link href="/how-it-works#payouts">How payouts work</Link>
         </p>
       </div>
+      {chargesOwed(d, me.id) > 0 && (
+        <div className="msg err">
+          You owe Bidwell {formatMoney(chargesOwed(d, me.id))} for return trips on items found not as described. It comes out of your
+          next payouts. <Link href="/how-it-works#problems">Why</Link>
+        </div>
+      )}
 
       <div className="stats">
         <div className="card"><span className="small muted">Held for you now</span><span className="v">{formatMoney(heldTotal)}</span></div>

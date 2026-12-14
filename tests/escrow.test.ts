@@ -14,6 +14,7 @@ import {
   addDeliveryPartner,
   confirmDeliveryByPartner,
   assignCourier,
+  confirmPickup,
   recordFailedAttempt,
   reviewFailedAttempts,
   reviewSignatureDelivery,
@@ -79,7 +80,8 @@ function paidOrder() {
   /** Seller hands over to the partner, partner delivers with the winner's code. */
   const shipAndDeliver = (t = Date.now()) => {
     assignCourier(db, orderId, rider.id, "", t);
-    confirmDeliveryByPartner(db, orderId, rider.id, { method: "code", code: getOrder(db, orderId)!.delivery_code!, recipientName: "Buyer" }, t);
+    confirmPickup(db, orderId, rider.id, "pickup.jpg", t);
+    confirmDeliveryByPartner(db, orderId, rider.id, { method: "code", code: getOrder(db, orderId)!.delivery_code!, recipientName: "Buyer", photoPath: "hand.jpg" }, t);
   };
   return { db, seller, buyer, admin, rider, orderId, ref: p.reference, shipAndDeliver };
 }
@@ -134,21 +136,23 @@ test("buyer accepting the item pays the seller at once", () => {
   // Shipped but never delivered: nothing is released, however long it waits.
   const b = paidOrder();
   assignCourier(b.db, b.orderId, b.rider.id, "");
+  confirmPickup(b.db, b.orderId, b.rider.id, "pickup.jpg");
   assert.equal(runEscrowTimers(b.db, Date.now() + 60 * 24 * HOUR).released, 0);
 });
 
 test("delivery partner needs the right code, or a signature and photo that Bidwell checks", () => {
   const { db, buyer, rider, orderId } = paidOrder();
   assignCourier(db, orderId, rider.id, "");
+  confirmPickup(db, orderId, rider.id, "pickup.jpg");
   const code = getOrder(db, orderId)!.delivery_code!;
   const wrong = code === "000000" ? "111111" : "000000";
-  assert.throws(() => confirmDeliveryByPartner(db, orderId, buyer.id, { method: "code", code, recipientName: "B" }), /isn't assigned/);
-  assert.throws(() => confirmDeliveryByPartner(db, orderId, rider.id, { method: "code", code, recipientName: " " }), /name/);
+  assert.throws(() => confirmDeliveryByPartner(db, orderId, buyer.id, { method: "code", code, recipientName: "B", photoPath: "hand.jpg" }), /isn't assigned/);
+  assert.throws(() => confirmDeliveryByPartner(db, orderId, rider.id, { method: "code", code, recipientName: " ", photoPath: "hand.jpg" }), /name/);
   for (let i = 4; i >= 1; i--)
-    assert.throws(() => confirmDeliveryByPartner(db, orderId, rider.id, { method: "code", code: wrong, recipientName: "B" }), new RegExp(`${i} tr`));
-  assert.throws(() => confirmDeliveryByPartner(db, orderId, rider.id, { method: "code", code: wrong, recipientName: "B" }), /signature and a photo instead/);
-  assert.throws(() => confirmDeliveryByPartner(db, orderId, rider.id, { method: "code", code, recipientName: "B" }), /signature and a photo instead/);
-  assert.throws(() => confirmDeliveryByPartner(db, orderId, rider.id, { method: "signature", signature: "data:image/png;base64,xx", recipientName: "B" }), /sign/);
+    assert.throws(() => confirmDeliveryByPartner(db, orderId, rider.id, { method: "code", code: wrong, recipientName: "B", photoPath: "hand.jpg" }), new RegExp(`${i} tr`));
+  assert.throws(() => confirmDeliveryByPartner(db, orderId, rider.id, { method: "code", code: wrong, recipientName: "B", photoPath: "hand.jpg" }), /signature and a photo instead/);
+  assert.throws(() => confirmDeliveryByPartner(db, orderId, rider.id, { method: "code", code, recipientName: "B", photoPath: "hand.jpg" }), /signature and a photo instead/);
+  assert.throws(() => confirmDeliveryByPartner(db, orderId, rider.id, { method: "signature", signature: "data:image/png;base64,xx", recipientName: "B", photoPath: "x.jpg" }), /sign/);
   const sig = "data:image/png;base64," + "A".repeat(400);
   assert.throws(() => confirmDeliveryByPartner(db, orderId, rider.id, { method: "signature", signature: sig, recipientName: "Kofi" }), /photo/);
   confirmDeliveryByPartner(db, orderId, rider.id, { method: "signature", signature: sig, recipientName: "Kofi", photoPath: "x.jpg" });
@@ -260,6 +264,7 @@ test("payout account needs valid details", () => {
 test("three proven failed attempts, checked by Bidwell, send the item back and refund the rest", async () => {
   const { db, buyer, rider, orderId, ref } = paidOrder();
   assignCourier(db, orderId, rider.id, "");
+  confirmPickup(db, orderId, rider.id, "pickup.jpg");
   const photo = "/proofs/x.jpg";
   const here = { lat: 5.6, lng: -0.18, accuracyM: 12 };
   const t = Date.now();

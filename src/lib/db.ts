@@ -234,6 +234,43 @@ CREATE TABLE IF NOT EXISTS delivery_attempts (
   UNIQUE (order_id, attempt_no)
 );
 
+-- What delivery partners earn: a share of the delivery fee per confirmed delivery or return,
+-- a fixed amount per accepted failed attempt, and (negative) the cost of an item damaged in their care.
+CREATE TABLE IF NOT EXISTS rider_earnings (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  courier_id   INTEGER NOT NULL REFERENCES users(id),
+  order_id     INTEGER NOT NULL REFERENCES orders(id),
+  kind         TEXT NOT NULL CHECK (kind IN ('delivery','attempt','return','damage')),
+  attempt_id   INTEGER NOT NULL DEFAULT 0,
+  amount_cents INTEGER NOT NULL,
+  status       TEXT NOT NULL DEFAULT 'owed' CHECK (status IN ('owed','paid')),
+  note         TEXT,
+  created_at   INTEGER NOT NULL,
+  paid_at      INTEGER,
+  UNIQUE (order_id, kind, attempt_id)
+);
+
+-- Money a member owes Bidwell (e.g. a seller's share of a return trip), taken from their next payouts.
+CREATE TABLE IF NOT EXISTS member_charges (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id      INTEGER NOT NULL REFERENCES users(id),
+  order_id     INTEGER REFERENCES orders(id),
+  amount_cents INTEGER NOT NULL,
+  left_cents   INTEGER NOT NULL,
+  reason       TEXT NOT NULL,
+  created_at   INTEGER NOT NULL
+);
+
+-- Links emailed to confirm an address. Only a hash of the token is kept.
+CREATE TABLE IF NOT EXISTS email_tokens (
+  token_hash TEXT PRIMARY KEY,
+  user_id    INTEGER NOT NULL REFERENCES users(id),
+  email      TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  used_at    INTEGER,
+  created_at INTEGER NOT NULL
+);
+
 -- Text messages waiting to go out. Written inside transactions, sent afterwards by sendNotifications().
 CREATE TABLE IF NOT EXISTS notifications (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -454,12 +491,24 @@ const ADDED_COLUMNS: [table: string, column: string, definition: string][] = [
   ["payout_accounts", "hold_until", "INTEGER"],
   // When this session passed the admin text-message check.
   ["sessions", "admin_ok_at", "INTEGER"],
+  // Email confirmation by link. Accounts that existed before this was added are counted as confirmed.
+  ["users", "email_verified_at", "INTEGER"],
+  // A delivery partner that is a registered, insured courier company (needed for expensive items).
+  ["users", "insured", "INTEGER NOT NULL DEFAULT 0"],
+  // The rider photographs the item when collecting it, so damage on the way can be pinned down.
+  ["orders", "pickup_photo", "TEXT"],
+  ["orders", "picked_up_at", "INTEGER"],
+  // Who pays the return trip after an upheld report: 'seller', 'buyer' or 'split'.
+  ["orders", "return_paid_by", "TEXT"],
 ];
 
 function migrate(db: DatabaseSync) {
   for (const [table, column, definition] of ADDED_COLUMNS) {
     const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
-    if (!cols.some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    if (!cols.some((c) => c.name === column)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+      if (table === "users" && column === "email_verified_at") db.exec(`UPDATE users SET email_verified_at = created_at`);
+    }
   }
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS users_verified_phone ON users(phone) WHERE phone_verified_at IS NOT NULL`);
 }

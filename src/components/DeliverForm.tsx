@@ -2,7 +2,22 @@
 
 import { useEffect, useRef, useState } from "react";
 import { ActionForm, Submit } from "./Form.tsx";
-import { failedAttemptAction, partnerDeliverAction, returnToSellerAction } from "@/app/actions.ts";
+import { failedAttemptAction, partnerDeliverAction, pickupAction, returnToSellerAction } from "@/app/actions.ts";
+
+/** The partner collects the item from the seller and photographs it before leaving. */
+export function PickupForm({ orderId }: { orderId: number }) {
+  return (
+    <ActionForm action={pickupAction}>
+      <input type="hidden" name="order_id" value={orderId} />
+      <label>
+        Photo of the item at collection
+        <span className="hint">Show the whole item clearly, out of the bag if you can. If it arrives damaged, this photo shows it was fine when you took it, or not.</span>
+        <input name="photo" type="file" accept="image/*" capture="environment" required />
+      </label>
+      <div><Submit>Confirm collected from seller</Submit></div>
+    </ActionForm>
+  );
+}
 
 /** What a delivery partner fills in at the door: the winner's code, or their signature. */
 export default function DeliverForm({
@@ -44,14 +59,17 @@ export default function DeliverForm({
         <>
           <SignaturePad onChange={setSignature} />
           <input type="hidden" name="signature" value={signature} />
-          {mode === "deliver" && (
-            <label>
-              Photo of the handover
-              <span className="hint">The item with the person receiving it. Bidwell checks signature deliveries before the seller is paid.</span>
-              <input name="photo" type="file" accept="image/*" capture="environment" required />
-            </label>
-          )}
         </>
+      )}
+      {mode === "deliver" && (
+        <label>
+          Photo of the handover
+          <span className="hint">
+            The item with the person receiving it, so its condition at handover is on record.
+            {method === "signature" ? " Bidwell checks signature deliveries before the seller is paid." : ""}
+          </span>
+          <input name="photo" type="file" accept="image/*" capture="environment" required />
+        </label>
       )}
       <div><Submit>{mode === "deliver" ? "Confirm delivery" : "Confirm returned to seller"}</Submit></div>
     </ActionForm>

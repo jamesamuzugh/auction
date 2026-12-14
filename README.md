@@ -12,12 +12,26 @@ Any change to how the site behaves must update that page in the same PR, and its
 
 ## Verification
 
-Everyone confirms a phone number (6-digit SMS code: 10 minutes to use it, 5 tries, at most 5 texts an
+Everyone confirms their email address (a link, valid 24 hours, sent by SMTP with `EMAIL_PROVIDER=smtp`,
+or shown on screen when it's empty) and a phone number (6-digit SMS code: 10 minutes to use it, 5 tries, at most 5 texts an
 hour) and sends an ID (Ghana Card, passport, driver's licence or voter ID, plus a selfie holding it)
 before they can bid or list. Admins approve or reject ID checks on `/admin`. A phone number or ID
 number can belong to only one account, and members must be 18 or older. ID photos are private
 (`KYC_DIR`, default `data/kyc`) and shown only to the member and admins. SMS goes through Hubtel or
 Arkesel (`SMS_PROVIDER`); with neither set in development, the code is shown on screen.
+
+## Delivery partners and who pays when things go wrong
+
+- Riders photograph the item at pickup and at handover. They earn `RIDER_SHARE_PERCENT` (85) of
+  the delivery fee per confirmed delivery or return and `FAILED_ATTEMPT_PAY` per accepted failed
+  attempt. `/admin` lists what's owed; `/deliveries` shows each rider their pay.
+- Items that sold above `INSURED_COURIER_ABOVE` (2000) can only be assigned to partners marked as
+  registered, insured courier companies.
+- Upheld report, item goes back: the admin picks who pays the return trip (seller, who also gets a
+  strike; winner, from their refund; or half each). A seller's share is taken from their next payouts.
+- Damaged on the way (fine in the pickup photo): winner refunded in full, seller paid, rider charged
+  the sale price against their pay.
+- Auction sales are final: there's no "changed my mind" report.
 
 ## Delivery prices
 
@@ -147,10 +161,10 @@ that on in production.
 1. Start from a fresh `DATA_DIR` (new empty database and folders), so no test accounts, test
    admins or pretend payments carry over.
 2. Set `LIVE_MODE=1`. The site refuses to run until demo payments and demo SMS are off and live
-   Paystack keys, Hubtel, `CRON_SECRET`, `ADMIN_EMAILS`, `ADMIN_PHONES` and an https `APP_URL`
-   are set. Every page shows what's missing.
-3. Sign up with each admin email yourself, verify the phone listed in `ADMIN_PHONES`, then
-   sign in and confirm the texted code.
+   Paystack keys, Hubtel, SMTP email, `CRON_SECRET`, `ADMIN_EMAILS`, `ADMIN_PHONES` and an https
+   `APP_URL` are set. Every page shows what's missing.
+3. Sign up with each admin email yourself, confirm the emailed link, verify the phone listed in
+   `ADMIN_PHONES`, then sign in and confirm the texted code. Admins need both confirmed.
 4. Set up the cron job, and check Paystack keeps funds in your balance for payouts.
 
 ## Tests
@@ -168,7 +182,8 @@ recording (double notifications, underpayment, wrong currency) and the Paystack 
 ## Not built yet
 
 - Admin moderation of listings (listings with phone numbers, emails or links are refused)
-- Email confirmation of addresses (admins are protected by `ADMIN_PHONES` instead; password
-  resets use the verified phone)
+- Changing the email on an account (password resets use the verified phone)
+- Paying riders automatically: `/admin` lists what each rider is owed and you mark it paid
+- Photos when a rider collects a disputed item from the winner for its return
 - Verifying payout account names with Paystack before saving
 - Checking Ghana Card details against the national register

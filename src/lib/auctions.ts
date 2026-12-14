@@ -9,6 +9,7 @@ import {
   BIG_BID_MULTIPLE,
   dispatchDeadlineHours,
   hoursText,
+  insuredCourierAbove,
   MAX_AUCTION_DAYS,
   MAX_CODE_ATTEMPTS,
   MAX_DELIVERY_ATTEMPTS,
@@ -20,6 +21,7 @@ import {
 } from "./rules.ts";
 import { cancelScheduled, notify } from "./notify.ts";
 import { linkedToSeller } from "./linked.ts";
+import { earnAttempts, earnDelivery, earnReturn } from "./riders.ts";
 
 export { MAX_CODE_ATTEMPTS, MAX_DELIVERY_ATTEMPTS } from "./rules.ts";
 
@@ -123,6 +125,9 @@ export type Order = {
   delivery_photo: string | null;
   delivery_review: "pending" | "approved" | null;
   return_kind: "failed_delivery" | "dispute" | null;
+  pickup_photo: string | null;
+  picked_up_at: number | null;
+  return_paid_by: "seller" | "buyer" | "split" | null;
 };
 
 export class AuctionError extends Error {}
@@ -531,25 +536,47 @@ export function markPaidOffline(db: DatabaseSync, orderId: number, note: string,
   });
 }
 
-export type DeliveryPartner = { id: number; name: string; company: string | null; email: string };
+export type DeliveryPartner = { id: number; name: string; company: string | null; email: string; insured: number };
 
 export function listDeliveryPartners(db: DatabaseSync): DeliveryPartner[] {
   return db
-    .prepare(`SELECT id, name, company, email FROM users WHERE role = 'courier' ORDER BY COALESCE(company, name)`)
+    .prepare(`SELECT id, name, company, email, insured FROM users WHERE role = 'courier' ORDER BY COALESCE(company, name)`)
     .all() as DeliveryPartner[];
 }
 
-/** An admin turns an existing account into a delivery partner account. */
-export function addDeliveryPartner(db: DatabaseSync, email: string, company: string) {
+/** Items that sold for more than INSURED_COURIER_ABOVE need a registered, insured courier company. */
+export function needsInsuredCourier(o: Pick<Order, "amount_cents">): boolean {
+  return o.amount_cents > Math.round(insuredCourierAbove() * 100);
+}
+
+function pickPartner(db: DatabaseSync, o: Order, courierId: number, missing: string) {
+  const partner = db.prepare(`SELECT id, name, company, insured FROM users WHERE id = ? AND role = 'courier'`).get(courierId) as
+    | { id: number; name: string; company: string | null; insured: number }
+    | undefined;
+  if (!partner) throw new AuctionError(missing);
+  if (partner.id === o.buyer_id || partner.id === o.seller_id)
+    throw new AuctionError("A delivery partner can't deliver an order they are buying or selling.");
+  if (needsInsuredCourier(o) && !partner.insured)
+    throw new AuctionError(`This item sold for more than ${formatMoney(Math.round(insuredCourierAbove() * 100))}, so it must go with a registered, insured courier company.`);
+  return partner;
+}
+
+/**
+ * An admin turns an existing account into a delivery partner account. `insured` marks a
+ * registered courier company with insurance, which expensive items need.
+ */
+export function addDeliveryPartner(db: DatabaseSync, email: string, company: string, insured = false) {
   if (!company.trim()) throw new AuctionError("Enter the delivery company's name.");
-  const r = db.prepare(`UPDATE users SET role = 'courier', company = ? WHERE email = ?`).run(company.trim(), email.trim().toLowerCase());
+  const r = db
+    .prepare(`UPDATE users SET role = 'courier', company = ?, insured = ? WHERE email = ?`)
+    .run(company.trim(), insured ? 1 : 0, email.trim().toLowerCase());
   if (!r.changes) throw new AuctionError("No account uses that email. Ask the rider to sign up first.");
 }
 
 export function removeDeliveryPartner(db: DatabaseSync, userId: number) {
   const busy = db.prepare(`SELECT 1 FROM orders WHERE courier_id = ? AND status = 'shipped' LIMIT 1`).get(userId);
   if (busy) throw new AuctionError("This partner still has deliveries in progress.");
-  db.prepare(`UPDATE users SET role = 'member', company = NULL WHERE id = ?`).run(userId);
+  db.prepare(`UPDATE users SET role = 'member', company = NULL, insured = 0 WHERE id = ?`).run(userId);
 }
 
 /** Marks an order paid and starts the seller's clock to have the item ready. Call inside a transaction. */
@@ -592,12 +619,7 @@ export function markReadyForCollection(db: DatabaseSync, orderId: number, userId
 export function assignCourier(db: DatabaseSync, orderId: number, courierId: number, tracking: string, now = Date.now()) {
   const o = requireOrder(db, orderId);
   if (o.status !== "paid") throw new AuctionError("Only paid orders can be given to a delivery partner.");
-  const partner = db.prepare(`SELECT id, name, company FROM users WHERE id = ? AND role = 'courier'`).get(courierId) as
-    | { id: number; name: string; company: string | null }
-    | undefined;
-  if (!partner) throw new AuctionError("Choose a delivery partner.");
-  if (partner.id === o.buyer_id || partner.id === o.seller_id)
-    throw new AuctionError("A delivery partner can't deliver an order they are buying or selling.");
+  const partner = pickPartner(db, o, courierId, "Choose a delivery partner.");
   const carrier = partner.company ?? partner.name;
   const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, "0");
   tx(db, () => {
@@ -611,13 +633,29 @@ export function assignCourier(db: DatabaseSync, orderId: number, courierId: numb
       `Bidwell: "${o.auction_title}" is on its way with ${carrier}. Your delivery code is ${code}. Give it ONLY when the item is in your hands. Never accept or confirm anything for the rider before checking the item.`,
       now
     );
-    notify(db, o.seller_id, `Bidwell: ${carrier} will collect order #${o.id}. Only hand it to them.`, now);
+    notify(db, o.seller_id, `Bidwell: ${carrier} will collect order #${o.id}. Only hand it to them, and let them photograph it before they leave.`, now);
   });
 }
 
 export type DeliveryProof =
-  | { method: "code"; code: string; recipientName: string }
+  | { method: "code"; code: string; recipientName: string; photoPath?: string | null }
   | { method: "signature"; signature: string; recipientName: string; photoPath?: string | null };
+
+/**
+ * The partner collects the item from the seller and photographs it. If it arrives damaged, the
+ * pickup photo and the handover photo show whether it happened on the way.
+ */
+export function confirmPickup(db: DatabaseSync, orderId: number, courierId: number, photoPath: string | null, now = Date.now()) {
+  const o = requireOrder(db, orderId);
+  if (o.courier_id !== courierId) throw new AuctionError("This delivery isn't assigned to you.");
+  if (o.status !== "shipped") throw new AuctionError("This order isn't waiting for collection.");
+  if (o.picked_up_at) throw new AuctionError("You've already collected this item.");
+  if (!photoPath) throw new AuctionError("Take a photo of the item when you collect it.");
+  tx(db, () => {
+    db.prepare(`UPDATE orders SET pickup_photo = ?, picked_up_at = ? WHERE id = ?`).run(photoPath, now, o.id);
+    setStatus(db, o.id, "shipped", `${o.carrier} collected the item from the seller and photographed it.`, now);
+  });
+}
 
 /**
  * The delivery partner confirms they handed the item over. With the winner's code, the check
@@ -628,7 +666,9 @@ export function confirmDeliveryByPartner(db: DatabaseSync, orderId: number, cour
   const o = requireOrder(db, orderId);
   if (o.courier_id !== courierId) throw new AuctionError("This delivery isn't assigned to you.");
   if (o.status !== "shipped") throw new AuctionError("This order isn't out for delivery.");
+  if (!o.picked_up_at) throw new AuctionError("Confirm you collected the item (with a photo) before delivering it.");
   if (!proof.recipientName.trim()) throw new AuctionError("Enter the name of the person who received it.");
+  if (!proof.photoPath) throw new AuctionError("Take a photo of the item being handed over.");
   if (proof.method === "code") {
     if (o.delivery_code_attempts >= MAX_CODE_ATTEMPTS)
       throw new AuctionError("Too many wrong codes. Take the recipient's signature and a photo instead.");
@@ -644,14 +684,13 @@ export function confirmDeliveryByPartner(db: DatabaseSync, orderId: number, cour
   } else {
     if (!/^data:image\/png;base64,[A-Za-z0-9+/=]{200,}$/.test(proof.signature) || proof.signature.length > 400_000)
       throw new AuctionError("Ask the recipient to sign in the box.");
-    if (!proof.photoPath) throw new AuctionError("Take a photo of the item being handed over. Signatures need a photo.");
   }
   tx(db, () => {
     db.prepare(`UPDATE orders SET delivery_method = ?, delivery_recipient = ?, delivery_signature = ?, delivery_photo = ? WHERE id = ?`).run(
       proof.method,
       proof.recipientName.trim(),
       proof.method === "signature" ? proof.signature : null,
-      proof.method === "signature" ? (proof.photoPath ?? null) : null,
+      proof.photoPath ?? null,
       o.id
     );
     if (proof.method === "code") {
@@ -752,6 +791,7 @@ export function recordFailedAttempt(
   const o = requireOrder(db, orderId);
   if (o.courier_id !== courierId) throw new AuctionError("This delivery isn't assigned to you.");
   if (o.status !== "shipped") throw new AuctionError("This order isn't out for delivery.");
+  if (!o.picked_up_at) throw new AuctionError("Confirm you collected the item (with a photo) first.");
   if (!input.photoPath) throw new AuctionError("Take a photo at the address as proof of the visit.");
   if (input.note.trim().length < 5) throw new AuctionError("Say what happened, e.g. nobody home, phone off.");
   const valid = validAttempts(db, orderId);
@@ -814,6 +854,7 @@ export function reviewFailedAttempts(db: DatabaseSync, orderId: number, approve:
   if (!approve && note.trim().length < 5) throw new AuctionError("Say why the attempt doesn't count.");
   tx(db, () => {
     if (approve) {
+      earnAttempts(db, o.id, now);
       startReturn(db, o, "failed_delivery", now, `Bidwell checked the ${MAX_DELIVERY_ATTEMPTS} failed attempts. The item is going back to the seller at the winner's cost.`);
     } else {
       const last = validAttempts(db, o.id).at(-1)!;
@@ -831,11 +872,7 @@ export function reviewFailedAttempts(db: DatabaseSync, orderId: number, approve:
 export function startReturn(db: DatabaseSync, o: Order, kind: "failed_delivery" | "dispute", now: number, why: string, courierId?: number) {
   const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, "0");
   if (courierId != null) {
-    const partner = db.prepare(`SELECT id, name, company FROM users WHERE id = ? AND role = 'courier'`).get(courierId) as
-      | { id: number; name: string; company: string | null }
-      | undefined;
-    if (!partner) throw new AuctionError("Choose a delivery partner to collect the item.");
-    if (partner.id === o.buyer_id || partner.id === o.seller_id) throw new AuctionError("That partner is the buyer or seller on this order.");
+    const partner = pickPartner(db, o, courierId, "Choose a delivery partner to collect the item.");
     db.prepare(`UPDATE orders SET courier_id = ?, carrier = ? WHERE id = ?`).run(partner.id, partner.company ?? partner.name, o.id);
   }
   db.prepare(`UPDATE orders SET return_code = ?, return_kind = ?, delivery_code_attempts = 0 WHERE id = ?`).run(code, kind, o.id);
@@ -865,6 +902,7 @@ export function confirmReturnToSeller(db: DatabaseSync, orderId: number, courier
   }
   tx(db, () => {
     db.prepare(`UPDATE orders SET returned_at = ? WHERE id = ?`).run(now, o.id);
+    earnReturn(db, o, now);
     setStatus(db, o.id, "returned", `${o.carrier} returned the item to ${proof.recipientName.trim()} (${proof.method === "code" ? "seller's return code" : "signature"}).`, now);
   });
 }
@@ -882,6 +920,7 @@ export function deliveriesForPartner(db: DatabaseSync, courierId: number): Order
 export function confirmDelivery(db: DatabaseSync, o: Order, now: number, why: string) {
   const releaseAt = releaseTimeFor(now, o.auction_category);
   db.prepare(`UPDATE orders SET delivered_at = COALESCE(delivered_at, ?), release_at = ? WHERE id = ?`).run(now, releaseAt, o.id);
+  earnDelivery(db, o, now);
   const when = new Date(releaseAt).toUTCString().slice(0, 22) + " GMT";
   setStatus(db, o.id, "delivered", `${why} Funds release to the seller at ${when} unless a problem is reported.`, now);
   notify(

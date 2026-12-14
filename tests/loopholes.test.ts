@@ -12,6 +12,7 @@ import {
   addDeliveryPartner,
   applyPaymentResult,
   assignCourier,
+  confirmPickup,
   closeDueAuctions,
   confirmDeliveryByPartner,
   confirmReturnToSeller,
@@ -233,8 +234,9 @@ test("12: once the seller says it's ready, the deadline no longer applies", () =
 test("6: an upheld 'not as described' report refunds in full only after the item is back with the seller", () => {
   const { db, seller, buyer, rider, admin, orderId } = paid();
   assignCourier(db, orderId, rider.id, "");
+  confirmPickup(db, orderId, rider.id, "pickup.jpg");
   const o = getOrder(db, orderId)!;
-  confirmDeliveryByPartner(db, orderId, rider.id, { method: "code", code: o.delivery_code!, recipientName: "Kofi" });
+  confirmDeliveryByPartner(db, orderId, rider.id, { method: "code", code: o.delivery_code!, recipientName: "Kofi", photoPath: "hand.jpg" });
   const d = openDispute(db, orderId, buyer.id, "Item not as described", "It's a different model from the photos.", Date.now(), ["p1.jpg"]);
   assert.equal((db.prepare(`SELECT COUNT(*) AS n FROM dispute_photos WHERE dispute_id = ?`).get(d) as { n: number }).n, 1);
   assert.throws(() => resolveDispute(db, d, admin.id, "return", "Not as described.", Date.now(), seller.id), /delivery partner|buyer or seller/);
@@ -275,7 +277,8 @@ test("15: changing payout details holds payouts for a day and texts the owner", 
   assert.ok(texts.some((t) => t.phone === "0241112222"), "the old mobile money number is told");
   // Complete the sale; the payout waits for the hold.
   assignCourier(db, orderId, rider.id, "");
-  confirmDeliveryByPartner(db, orderId, rider.id, { method: "code", code: getOrder(db, orderId)!.delivery_code!, recipientName: "Kofi" });
+  confirmPickup(db, orderId, rider.id, "pickup.jpg");
+  confirmDeliveryByPartner(db, orderId, rider.id, { method: "code", code: getOrder(db, orderId)!.delivery_code!, recipientName: "Kofi", photoPath: "hand.jpg" });
   const { acceptItem } = await import("../src/lib/escrow.ts");
   acceptItem(db, orderId, buyer.id);
   process.env.PAYMENTS_DEMO = "1";
@@ -284,17 +287,20 @@ test("15: changing payout details holds payouts for a day and texts the owner", 
   assert.equal(getPayoutForOrder(db, orderId)!.status, "paid");
 });
 
-test("4: admins need a verified phone on ADMIN_PHONES when it's set", () => {
+test("4: admins need a confirmed email and phone, on ADMIN_PHONES when it's set", () => {
   const before = { e: process.env.ADMIN_EMAILS, p: process.env.ADMIN_PHONES };
   process.env.ADMIN_EMAILS = "boss@example.com";
   try {
     delete process.env.ADMIN_PHONES;
-    assert.ok(isAdminUser({ email: "boss@example.com" }));
+    const ok = { email: "boss@example.com", email_verified_at: 1, phone: "+233241234567", phone_verified_at: 1 };
+    assert.ok(isAdminUser(ok));
+    assert.ok(!isAdminUser({ ...ok, email_verified_at: null }), "unconfirmed email isn't enough");
+    assert.ok(!isAdminUser({ ...ok, phone_verified_at: null }), "unconfirmed phone isn't enough");
     process.env.ADMIN_PHONES = "0241234567";
-    assert.ok(!isAdminUser({ email: "boss@example.com" }), "email alone isn't enough");
-    assert.ok(!isAdminUser({ email: "boss@example.com", phone: "+233241234567", phone_verified_at: null }));
-    assert.ok(isAdminUser({ email: "boss@example.com", phone: "+233241234567", phone_verified_at: 1 }));
-    assert.ok(!isAdminUser({ email: "other@example.com", phone: "+233241234567", phone_verified_at: 1 }));
+    assert.ok(!isAdminUser({ email: "boss@example.com", email_verified_at: 1 }), "email alone isn't enough");
+    assert.ok(isAdminUser(ok));
+    assert.ok(!isAdminUser({ ...ok, phone: "+233200000000" }), "phone must be on ADMIN_PHONES");
+    assert.ok(!isAdminUser({ ...ok, email: "other@example.com" }));
   } finally {
     process.env.ADMIN_EMAILS = before.e ?? "";
     if (before.p === undefined) delete process.env.ADMIN_PHONES;
@@ -325,11 +331,12 @@ test("4: texted codes work once, expire and allow few tries", () => {
 
 test("5: live mode lists every unsafe setting", () => {
   const problems = liveProblems({ PAYMENTS_DEMO: "1", SMS_PROVIDER: "demo" } as unknown as NodeJS.ProcessEnv);
-  for (const k of ["PAYMENTS_DEMO", "PAYSTACK_SECRET_KEY", "SMS_PROVIDER", "CRON_SECRET", "ADMIN_EMAILS", "ADMIN_PHONES", "APP_URL"])
+  for (const k of ["PAYMENTS_DEMO", "PAYSTACK_SECRET_KEY", "SMS_PROVIDER", "EMAIL_PROVIDER", "CRON_SECRET", "ADMIN_EMAILS", "ADMIN_PHONES", "APP_URL"])
     assert.ok(problems.some((p) => p.startsWith(k)), k);
   assert.deepEqual(
     liveProblems({
       PAYMENTS_DEMO: "0", PAYSTACK_SECRET_KEY: "sk_live_x", SMS_PROVIDER: "hubtel", HUBTEL_CLIENT_ID: "a", HUBTEL_CLIENT_SECRET: "b",
+      EMAIL_PROVIDER: "smtp", SMTP_HOST: "mail.example", SMTP_USER: "no-reply@example", SMTP_PASS: "x",
       CRON_SECRET: "0123456789abcdef", ADMIN_EMAILS: "a@b.c", ADMIN_PHONES: "0241234567", APP_URL: "https://bidwell.example",
     } as unknown as NodeJS.ProcessEnv),
     []
@@ -372,6 +379,7 @@ test("2: a failed attempt must be near the winner's map pin", () => {
   setShippingAddress(db, orderId, buyer.id, { ...addr("Accra", "Greater Accra"), lat: 5.6037, lng: -0.187 });
   db.prepare(`UPDATE orders SET status = 'paid' WHERE id = ?`).run(orderId);
   assignCourier(db, orderId, rider.id, "");
+  confirmPickup(db, orderId, rider.id, "pickup.jpg");
   const far = { note: "Nobody home", photoPath: "x.jpg", lat: 5.65, lng: -0.187, accuracyM: 10 };
   assert.throws(() => recordFailedAttempt(db, orderId, rider.id, far), /map pin/);
   assert.equal(recordFailedAttempt(db, orderId, rider.id, { ...far, lat: 5.6039 }), 1);

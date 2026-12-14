@@ -241,12 +241,14 @@ export function ResolveForm({
   disputeId,
   canResume,
   canReturn,
+  canDamage = false,
   partners,
 }: {
   orderId: number;
   disputeId: number;
   canResume: boolean;
   canReturn: boolean;
+  canDamage?: boolean;
   partners: { id: number; label: string }[];
 }) {
   return (
@@ -257,8 +259,14 @@ export function ResolveForm({
         <legend>Decision</legend>
         {canReturn && (
           <label className="choice">
-            <input type="radio" name="outcome" value="return" required /> Collect the item from the winner, then refund them in full once
-            the seller has it back
+            <input type="radio" name="outcome" value="return" required /> Collect the item from the winner, then refund them once the
+            seller has it back
+          </label>
+        )}
+        {canDamage && (
+          <label className="choice">
+            <input type="radio" name="outcome" value="transit_damage" /> Damaged on the way (fine in the pickup photo): refund the winner in
+            full, pay the seller, charge the rider the sale price
           </label>
         )}
         <label className="choice"><input type="radio" name="outcome" value="refund" required /> Refund the winner in full now (item never arrived)</label>
@@ -275,6 +283,16 @@ export function ResolveForm({
             {partners.map((p) => (
               <option key={p.id} value={p.id}>{p.label}</option>
             ))}
+          </select>
+        </label>
+      )}
+      {canReturn && (
+        <label>
+          Who pays the return trip <span className="hint">Only for the collect-then-refund decision. Whoever is at fault pays.</span>
+          <select name="return_paid_by" defaultValue="seller">
+            <option value="seller">Seller: not as described, faulty or wrong item (seller also gets a strike)</option>
+            <option value="buyer">Winner: taken from their refund</option>
+            <option value="split">Half each: unclear who is at fault</option>
           </select>
         </label>
       )}

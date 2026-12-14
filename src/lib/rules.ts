@@ -133,6 +133,36 @@ export const MIN_AGE = 18;
 /** Longest an auction can run. */
 export const MAX_AUCTION_DAYS = 90;
 
+/** A non-negative number from the environment, or the default. */
+function envNumber(name: string, fallback: number, max = Infinity): number {
+  const n = Number(process.env[name] ?? fallback);
+  return Number.isFinite(n) && n >= 0 && n <= max ? n : fallback;
+}
+
+/**
+ * Riders are paid per confirmed delivery: this percent of the delivery fee goes to the rider,
+ * Bidwell keeps the rest (James, 2026-12-14). The same share applies to a return trip.
+ */
+export function riderSharePercent(): number {
+  return envNumber("RIDER_SHARE_PERCENT", 85, 100);
+}
+
+/** A fixed amount (in whole currency units) a rider earns for each failed attempt Bidwell accepts. */
+export function failedAttemptPay(): number {
+  return envNumber("FAILED_ATTEMPT_PAY", 10);
+}
+
+/**
+ * Items that sold for more than this (whole currency units) must go with a registered, insured
+ * courier company rather than an individual rider.
+ */
+export function insuredCourierAbove(): number {
+  return envNumber("INSURED_COURIER_ABOVE", 2000);
+}
+
+/** How long the link in a confirm-your-email message works. */
+export const EMAIL_LINK_HOURS = 24;
+
 /** "6 hours", "1 hour", "1.5 hours". */
 export function hoursText(h: number): string {
   const n = Math.round(h * 10) / 10;

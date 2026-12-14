@@ -3,7 +3,10 @@ import { db, requireUser } from "@/lib/server.ts";
 import { deliveriesForPartner, deliveryAttempts, MAX_CODE_ATTEMPTS, MAX_DELIVERY_ATTEMPTS } from "@/lib/auctions.ts";
 import { hoursText, MIN_HOURS_BETWEEN_ATTEMPTS } from "@/lib/rules.ts";
 import { ORDER_LABEL, dateTime } from "@/lib/format.ts";
-import DeliverForm, { FailedAttemptForm } from "@/components/DeliverForm.tsx";
+import DeliverForm, { FailedAttemptForm, PickupForm } from "@/components/DeliverForm.tsx";
+import { earningsFor, owedTo } from "@/lib/riders.ts";
+import { formatMoney } from "@/lib/money.ts";
+import { failedAttemptPay, riderSharePercent } from "@/lib/rules.ts";
 
 export const dynamic = "force-dynamic";
 
@@ -21,10 +24,37 @@ export default async function Deliveries() {
       <div>
         <h1>Deliveries</h1>
         <p className="muted" style={{ margin: 0 }}>
-          {me.company ?? me.name} · Confirm each handover with the winner&apos;s 6-digit delivery code. Use a signature only if the code
-          really can&apos;t be given: it needs a photo of the handover and Bidwell checks it before the seller is paid.
+          {me.company ?? me.name} · Photograph each item when you collect it and again at the handover. Confirm the handover with the
+          winner&apos;s 6-digit delivery code. Use a signature only if the code really can&apos;t be given: Bidwell checks it before the
+          seller is paid. If an item was fine in your pickup photo and damaged at handover, its price comes out of your pay.
         </p>
       </div>
+      {(() => {
+        const owed = owedTo(d, me.id);
+        const pay = earningsFor(d, me.id, 30);
+        return (
+          <div className="card pad stack">
+            <div className="spread">
+              <h2 style={{ margin: 0 }}>Your pay</h2>
+              <span className={`pill ${owed < 0 ? "err" : "ok"}`}>{owed < 0 ? `You owe ${formatMoney(-owed)}` : `${formatMoney(owed)} to be paid`}</span>
+            </div>
+            <p className="small muted" style={{ margin: 0 }}>
+              You earn {riderSharePercent()}% of the delivery fee for each delivery the winner&apos;s code confirms (or Bidwell approves),
+              the same for a return trip, and {formatMoney(Math.round(failedAttemptPay() * 100))} for each failed attempt Bidwell accepts.
+            </p>
+            {pay.length > 0 && (
+              <div className="small">
+                {pay.map((e) => (
+                  <div key={e.id} className="spread">
+                    <span className="muted">{dateTime(e.created_at)} · {e.note}</span>
+                    <span>{formatMoney(e.amount_cents)}{e.status === "paid" ? " · paid" : ""}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })()}
       {returning.map((o) => (
         <div key={o.id} className="card pad dispute open" style={{ display: "grid", gap: 12 }}>
           <div className="spread">
@@ -53,7 +83,14 @@ export default async function Deliveries() {
             {o.ship_line1}{o.ship_line2 && <>, {o.ship_line2}</>}<br />
             {o.ship_city}, {o.ship_region} {o.ship_postal} · {o.ship_country}
           </address>
-          <div className="small muted">Picked up from {o.seller_name} · {o.shipped_at && dateTime(o.shipped_at)}</div>
+          {!o.picked_up_at ? (
+            <>
+              <div>First collect it from <strong>{o.seller_name}</strong> (assigned {o.shipped_at && dateTime(o.shipped_at)}).</div>
+              <PickupForm orderId={o.id} />
+            </>
+          ) : (
+          <>
+          <div className="small muted">Collected from {o.seller_name} · {dateTime(o.picked_up_at)}</div>
           {(() => {
             const tries = deliveryAttempts(d, o.id).filter((t) => !t.voided);
             if (tries.length >= MAX_DELIVERY_ATTEMPTS)
@@ -75,6 +112,8 @@ export default async function Deliveries() {
               </>
             );
           })()}
+          </>
+          )}
         </div>
       ))}
       {done.length > 0 && (

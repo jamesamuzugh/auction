@@ -23,7 +23,7 @@ import {
 } from "@/lib/users.ts";
 import { issueCode, useCode } from "@/lib/codes.ts";
 import { recordDevice } from "@/lib/linked.ts";
-import { LOGIN_LOCK_MINUTES, MAX_LOGIN_FAILURES } from "@/lib/rules.ts";
+import { EMAIL_LINK_HOURS, LOGIN_LOCK_MINUTES, MAX_LOGIN_FAILURES } from "@/lib/rules.ts";
 import {
   AuctionError,
   CATEGORIES,
@@ -37,6 +37,7 @@ import {
   addDeliveryPartner,
   adminConfirmDelivery,
   confirmDeliveryByPartner,
+  confirmPickup,
   confirmReturnToSeller,
   recordFailedAttempt,
   MAX_DELIVERY_ATTEMPTS,
@@ -56,7 +57,7 @@ import { saveKycPhoto, saveOptionalPhotos, saveProofPhoto, uploadDir } from "@/l
 import { setDeliveryRate } from "@/lib/delivery.ts";
 import { BANDS, GHANA_REGIONS, SIZES, type DistanceBand, type ItemSize } from "@/lib/places.ts";
 import { smsProvider } from "@/lib/sms.ts";
-import { assertVerified, confirmPhoneCode, reviewIdCheck, startPhoneCheck, submitIdCheck, validateIdDetails } from "@/lib/verify.ts";
+import { assertVerified, confirmEmailToken, confirmPhoneCode, reviewIdCheck, startEmailCheck, startPhoneCheck, submitIdCheck, validateIdDetails } from "@/lib/verify.ts";
 import {
   DISPUTE_REASONS,
   MAX_DISPUTE_PHOTOS,
@@ -73,7 +74,11 @@ import {
   retryRefund,
   savePayoutAccount,
   type Resolution,
+  type ReturnPaidBy,
 } from "@/lib/escrow.ts";
+import { markRiderPaid } from "@/lib/riders.ts";
+import { formatMoney } from "@/lib/money.ts";
+import { emailProvider } from "@/lib/email.ts";
 
 const str = (f: FormData, k: string) => String(f.get(k) ?? "");
 
@@ -129,10 +134,50 @@ export async function registerAction(_: FormState, f: FormData): Promise<FormSta
     recordFailure(d, ipKey, 5, 3_600_000); // at most 5 sign-ups an hour from one network
     const u = registerUser(d, str(f, "email"), str(f, "name"), str(f, "password"));
     await startSession(u.id);
+    // In demo mode the link can only be shown on the Verify page, so it's sent from there instead.
+    if (emailProvider().name !== "demo") await sendEmailLink(u.id).catch((e) => console.error("confirm email failed", e));
   } catch (e) {
     return fail(e);
   }
   redirect(safeNext(str(f, "next")));
+}
+
+/** Emails a confirm-your-address link. Returns the link itself in demo mode so it can be shown. */
+async function sendEmailLink(userId: number): Promise<{ demoLink?: string }> {
+  const { email, token } = startEmailCheck(getDb(), userId);
+  const link = `${await baseUrl()}/verify-email?t=${token}`;
+  const mail = emailProvider();
+  const r = await mail.send(
+    email,
+    "Confirm your email for Bidwell",
+    `Hello,\n\nConfirm this email address for your Bidwell account by opening this link:\n\n${link}\n\nThe link works for ${EMAIL_LINK_HOURS} hours. If you didn't sign up for Bidwell, ignore this email.\n`,
+    link
+  );
+  if (!r.ok) {
+    console.error("email failed", mail.name, r.error);
+    throw new AuctionError("We couldn't send the email. Try again in a few minutes.");
+  }
+  return { demoLink: r.demoLink };
+}
+
+export async function confirmEmailAction(_: FormState, f: FormData): Promise<FormState> {
+  const r = confirmEmailToken(getDb(), str(f, "t"));
+  if (!r.ok) return { error: r.error };
+  revalidatePath("/account/verify");
+  return { ok: "Thanks, your email address is confirmed." };
+}
+
+export async function sendEmailLinkAction(_: FormState): Promise<FormState> {
+  const user = await currentUser();
+  if (!user) redirect("/login?next=/account/verify");
+  try {
+    const r = await sendEmailLink(user.id);
+    return r.demoLink
+      ? { ok: `Demo mode, no email was sent. Open this link to confirm: ${r.demoLink}`, step: r.demoLink }
+      : { ok: `We emailed a link to ${user.email}. Open it to confirm. Check your spam folder if it isn't there in a few minutes.` };
+  } catch (e) {
+    return fail(e);
+  }
 }
 
 export async function loginAction(_: FormState, f: FormData): Promise<FormState> {
@@ -436,11 +481,11 @@ export async function partnerDeliverAction(_: FormState, f: FormData): Promise<F
   try {
     if (user.role !== "courier") throw new AuctionError("Only delivery partners can confirm deliveries.");
     const recipientName = str(f, "recipient");
+    const photoPath = await saveProofPhoto(f.get("photo"), "Take a photo of the item being handed over.");
     if (str(f, "method") === "signature") {
-      const photoPath = await saveProofPhoto(f.get("photo"), "Take a photo of the item being handed over. Signatures need a photo.");
       confirmDeliveryByPartner(db(), orderId, user.id, { method: "signature", signature: str(f, "signature"), recipientName, photoPath });
     } else {
-      confirmDeliveryByPartner(db(), orderId, user.id, { method: "code", code: str(f, "code"), recipientName });
+      confirmDeliveryByPartner(db(), orderId, user.id, { method: "code", code: str(f, "code"), recipientName, photoPath });
     }
   } catch (e) {
     return fail(e);
@@ -448,6 +493,37 @@ export async function partnerDeliverAction(_: FormState, f: FormData): Promise<F
   await moveMoney();
   revalidatePath("/deliveries");
   return { ok: `Order #${orderId} marked as delivered.` };
+}
+
+/** The partner collects the item from the seller, with a photo. */
+export async function pickupAction(_: FormState, f: FormData): Promise<FormState> {
+  const user = await currentUser();
+  if (!user) redirect("/login?next=/deliveries");
+  const orderId = Number(str(f, "order_id"));
+  try {
+    if (user.role !== "courier") throw new AuctionError("Only delivery partners can collect items.");
+    const photoPath = await saveProofPhoto(f.get("photo"), "Take a photo of the item when you collect it.");
+    confirmPickup(db(), orderId, user.id, photoPath);
+  } catch (e) {
+    return fail(e);
+  }
+  revalidatePath("/deliveries");
+  return { ok: `Order #${orderId} collected. Deliver it to the winner next.` };
+}
+
+/** Bidwell has paid a rider what they're owed. */
+export async function riderPaidAction(_: FormState, f: FormData): Promise<FormState> {
+  let paid = 0;
+  try {
+    await adminUser();
+    paid = markRiderPaid(getDb(), Number(str(f, "id")));
+    if (!paid) throw new AuctionError("Nothing is owed to this rider.");
+  } catch (e) {
+    return fail(e);
+  }
+  await moveMoney();
+  revalidatePath("/admin");
+  return { ok: `Marked ${formatMoney(paid)} as paid.` };
 }
 
 /** The partner couldn't deliver: photo at the address, phone location and a note. */
@@ -518,7 +594,7 @@ export async function partnerAdminAction(_: FormState, f: FormData): Promise<For
   try {
     await adminUser();
     if (str(f, "op") === "remove") removeDeliveryPartner(getDb(), Number(str(f, "id")));
-    else addDeliveryPartner(getDb(), str(f, "email"), str(f, "company"));
+    else addDeliveryPartner(getDb(), str(f, "email"), str(f, "company"), str(f, "insured") === "1");
   } catch (e) {
     return fail(e);
   }
@@ -614,10 +690,11 @@ export async function resolveDisputeAction(_: FormState, f: FormData): Promise<F
   try {
     const admin = await adminUser();
     const outcome = str(f, "outcome") as Resolution;
-    if (!["refund", "return", "release", "resume"].includes(outcome)) throw new AuctionError("Choose a decision.");
+    if (!["refund", "return", "release", "resume", "transit_damage"].includes(outcome)) throw new AuctionError("Choose a decision.");
     const courier = str(f, "courier_id") ? Number(str(f, "courier_id")) : undefined;
     if (outcome === "return" && !courier) throw new AuctionError("Choose the delivery partner who will collect the item.");
-    resolveDispute(db(), Number(str(f, "dispute_id")), admin.id, outcome, str(f, "note"), Date.now(), courier);
+    const payer = (str(f, "return_paid_by") || "seller") as ReturnPaidBy;
+    resolveDispute(db(), Number(str(f, "dispute_id")), admin.id, outcome, str(f, "note"), Date.now(), courier, payer);
   } catch (e) {
     return fail(e);
   }

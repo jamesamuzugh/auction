@@ -1,11 +1,12 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { db, moveMoney, requireUser } from "@/lib/server.ts";
-import { awaitingReturnReview, deliveryAttempts, getOrder, listDeliveryPartners, MAX_DELIVERY_ATTEMPTS, orderEvents } from "@/lib/auctions.ts";
+import { awaitingReturnReview, deliveryAttempts, getOrder, listDeliveryPartners, needsInsuredCourier, MAX_DELIVERY_ATTEMPTS, orderEvents } from "@/lib/auctions.ts";
 import { formatMoney, CURRENCY } from "@/lib/money.ts";
 import { ORDER_LABEL, ORDER_STEPS, dateTime } from "@/lib/format.ts";
 import {
   DISPUTE_REASONS,
+  disputeReturnSplit,
   canDispute,
   disputesForOrder,
   disputePhotos,
@@ -83,8 +84,8 @@ export default async function OrderPage({
   const releaseWindowOpen = o.status === "delivered" && o.release_at != null;
   const checkWindow = `${hoursText(checkHoursFor(o.auction_category))} of daytime`;
   const partners = listDeliveryPartners(d)
-    .filter((p) => p.id !== o.buyer_id && p.id !== o.seller_id)
-    .map((p) => ({ id: p.id, label: p.company ? `${p.company} (${p.name})` : p.name }));
+    .filter((p) => p.id !== o.buyer_id && p.id !== o.seller_id && (p.insured || !needsInsuredCourier(o)))
+    .map((p) => ({ id: p.id, label: `${p.company ? `${p.company} (${p.name})` : p.name}${p.insured ? " · insured" : ""}` }));
   const returnReview = me.isAdmin && awaitingReturnReview(d, o);
   const firstName = (n: string) => n.trim().split(/\s+/)[0];
   const feeOf = feeBase() === "total" ? "the total" : "the winning bid";
@@ -307,12 +308,17 @@ export default async function OrderPage({
       {o.status === "returning" && (
         <div className="card pad dispute open">
           <h2 style={{ margin: 0 }}>{o.return_kind === "dispute" ? "Going back to the seller after your report" : `Delivery failed ${MAX_DELIVERY_ATTEMPTS} times`}</h2>
-          {isBuyer && o.return_kind === "dispute" && (
-            <p>
-              A delivery partner will collect the item from you. Once the seller has it back you&apos;re refunded{" "}
-              <strong>{formatMoney(o.total_cents)}</strong> in full.
-            </p>
-          )}
+          {o.return_kind === "dispute" && (isBuyer || isSeller || me.isAdmin) && (() => {
+            const r = disputeReturnSplit(o);
+            return (
+              <p>
+                {isBuyer ? "A delivery partner will collect the item from you. " : ""}Once the seller has it back the winner is refunded{" "}
+                <strong>{formatMoney(r.refund)}</strong>
+                {r.buyerPays ? <> ({formatMoney(r.buyerPays)} of the {formatMoney(o.return_fee_cents)} return trip is taken off)</> : " in full"}.
+                {r.sellerPays > 0 && <> The seller pays {formatMoney(r.sellerPays)} for the return trip, taken from their next payout.</>}
+              </p>
+            );
+          })()}
           {isBuyer && o.return_kind !== "dispute" && (
             <p>
               The item is going back to the seller at your cost. Once it&apos;s returned you&apos;ll be refunded{" "}
@@ -380,7 +386,7 @@ export default async function OrderPage({
           {x.status === "open" && isBuyer && <p className="small muted">Bidwell will look at both sides and decide. The money stays frozen until then.</p>}
           {x.status === "open" && me.isAdmin && (
             <div style={{ marginTop: 12 }}>
-              <ResolveForm orderId={o.id} disputeId={x.id} canResume canReturn={!!o.delivered_at} partners={partners} />
+              <ResolveForm orderId={o.id} disputeId={x.id} canResume canReturn={!!o.delivered_at} canDamage={!!(o.delivered_at && o.pickup_photo && o.courier_id)} partners={partners} />
             </div>
           )}
         </div>
@@ -389,6 +395,10 @@ export default async function OrderPage({
       {isBuyer && canDispute(o) && (
         <details className="card pad">
           <summary><strong>Something wrong with this order?</strong> <span className="muted small">Report a problem</span></summary>
+          <p className="small muted" style={{ margin: "12px 0 0" }}>
+            Auction sales are final, so changing your mind isn&apos;t a reason to report. Report it if the item didn&apos;t arrive, isn&apos;t as
+            described, is faulty or damaged, or is the wrong item. <Link href="/how-it-works#problems">How reports work</Link>
+          </p>
           <div style={{ marginTop: 12 }}><DisputeForm orderId={o.id} reasons={DISPUTE_REASONS} /></div>
         </details>
       )}
@@ -419,12 +429,22 @@ export default async function OrderPage({
             {o.delivery_method === "admin" && <>Confirmed by Bidwell: {o.delivery_recipient}</>}
             {o.delivered_at && <span className="muted"> · {dateTime(o.delivered_at)} · {o.carrier}</span>}
           </div>
-          {o.delivery_photo && (
-            <a href={`/api/proofs/${o.delivery_photo}`} target="_blank" rel="noreferrer">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src={`/api/proofs/${o.delivery_photo}`} alt="Handover photo" className="kyc" />
-            </a>
-          )}
+          <div className="row" style={{ alignItems: "flex-start" }}>
+            {o.pickup_photo && (
+              <a href={`/api/proofs/${o.pickup_photo}`} target="_blank" rel="noreferrer" className="small muted">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img src={`/api/proofs/${o.pickup_photo}`} alt="Photo at pickup" className="kyc" />
+                <div>At pickup{o.picked_up_at ? `, ${dateTime(o.picked_up_at)}` : ""}</div>
+              </a>
+            )}
+            {o.delivery_photo && (
+              <a href={`/api/proofs/${o.delivery_photo}`} target="_blank" rel="noreferrer" className="small muted">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img src={`/api/proofs/${o.delivery_photo}`} alt="Handover photo" className="kyc" />
+                <div>At handover</div>
+              </a>
+            )}
+          </div>
           {o.delivery_signature && (
             // eslint-disable-next-line @next/next/no-img-element
             <img src={o.delivery_signature} alt={`Signature of ${o.delivery_recipient}`} className="sigimg" />

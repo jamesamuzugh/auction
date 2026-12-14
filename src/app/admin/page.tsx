@@ -22,8 +22,10 @@ import { AdminMarkPaidForm, AssignCourierForm } from "@/components/OrderForms.ts
 import { linkedAccountReport, loyalBidders } from "@/lib/linked.ts";
 import { MAX_STRIKES } from "@/lib/rules.ts";
 import AdminButton from "@/components/AdminButton.tsx";
-import { AddPartnerForm, RemovePartnerButton } from "@/components/PartnerForms.tsx";
-import { listDeliveryPartners } from "@/lib/auctions.ts";
+import { AddPartnerForm, RemovePartnerButton, RiderPaidButton } from "@/components/PartnerForms.tsx";
+import { listDeliveryPartners, needsInsuredCourier } from "@/lib/auctions.ts";
+import { ridersOwed } from "@/lib/riders.ts";
+import { failedAttemptPay, insuredCourierAbove, riderSharePercent } from "@/lib/rules.ts";
 import Countdown from "@/components/Countdown.tsx";
 import { DeliveryRatesForm, ReviewIdForm } from "@/components/VerifyForms.tsx";
 import { DOC_TYPES, pendingIdChecks, recentIdDecisions } from "@/lib/verify.ts";
@@ -62,7 +64,8 @@ export default async function Admin() {
   const struck = adminStruck(d);
   const linked = linkedAccountReport(d);
   const loyal = loyalBidders(d);
-  const partnerOptions = partners.map((p) => ({ id: p.id, label: p.company ? `${p.company} (${p.name})` : p.name }));
+  const partnerOptions = partners.map((p) => ({ id: p.id, insured: !!p.insured, label: `${p.company ? `${p.company} (${p.name})` : p.name}${p.insured ? " · insured" : ""}` }));
+  const owedRiders = ridersOwed(d);
   const photo = (f: string | null, alt: string) =>
     f ? (
       <a href={`/api/kyc/${f}`} target="_blank" rel="noopener">
@@ -106,7 +109,8 @@ export default async function Admin() {
                     <td><Link href={`/orders/${o.id}`}>{o.auction_title}</Link><div className="small muted">{o.seller_name}</div></td>
                     <td className="small">{o.pickup_city}, {o.pickup_region} → {o.ship_city}, {o.ship_region}</td>
                     <td className="small">{o.ready_at ? dateTime(o.ready_at) : o.ship_by ? <>Not yet · due <Countdown endsAt={o.ship_by} /></> : "Not yet"}</td>
-                    <td style={{ minWidth: 280 }}><AssignCourierForm orderId={o.id} partners={partnerOptions} /></td>
+                    <td style={{ minWidth: 280 }}><AssignCourierForm orderId={o.id} partners={needsInsuredCourier(o) ? partnerOptions.filter((p) => p.insured) : partnerOptions} />
+                      {needsInsuredCourier(o) && <div className="small muted">Over {formatMoney(Math.round(insuredCourierAbove() * 100))}: insured courier companies only.</div>}</td>
                   </tr>
                 ))}
               </tbody>
@@ -371,6 +375,8 @@ export default async function Admin() {
         <h2>Delivery partners</h2>
         <p className="small muted" style={{ marginTop: -6 }}>
           Riders sign up for a normal account first, then you add them here. They get a Deliveries page to confirm handovers.
+          Items that sold for more than {formatMoney(Math.round(insuredCourierAbove() * 100))} can only go with a partner marked as a
+          registered, insured courier company.
         </p>
         <div className="card pad" style={{ display: "grid", gap: 12 }}>
           {partners.length > 0 && (
@@ -378,7 +384,7 @@ export default async function Admin() {
               <table className="list">
                 <tbody>
                   {partners.map((p) => (
-                    <tr key={p.id}><td><strong>{p.company}</strong></td><td>{p.name}</td><td className="muted">{p.email}</td><td><RemovePartnerButton id={p.id} /></td></tr>
+                    <tr key={p.id}><td><strong>{p.company}</strong>{p.insured ? <> <span className="pill ok">Insured company</span></> : null}</td><td>{p.name}</td><td className="muted">{p.email}</td><td><RemovePartnerButton id={p.id} /></td></tr>
                   ))}
                 </tbody>
               </table>
@@ -386,6 +392,35 @@ export default async function Admin() {
           )}
           <AddPartnerForm />
         </div>
+      </section>
+
+      <section>
+        <h2>Rider pay owed {owedRiders.length > 0 && <span className="pill">{owedRiders.length}</span>}</h2>
+        <p className="small muted" style={{ marginTop: -6 }}>
+          Riders earn {riderSharePercent()}% of the delivery fee per confirmed delivery or return and{" "}
+          {formatMoney(Math.round(failedAttemptPay() * 100))} per accepted failed attempt. Damage on the way is taken off. Pay them (for
+          example by mobile money), then mark it paid here.
+        </p>
+        {owedRiders.length === 0 ? (
+          <div className="card empty-state">No rider pay owed.</div>
+        ) : (
+          <div className="card table-wrap">
+            <table className="list">
+              <thead><tr><th>Partner</th><th>Phone</th><th>Items</th><th className="num">Owed</th><th></th></tr></thead>
+              <tbody>
+                {owedRiders.map((r) => (
+                  <tr key={r.id}>
+                    <td><strong>{r.company ?? r.name}</strong> <span className="muted small">{r.name}</span></td>
+                    <td className="small">{r.phone ?? "—"}</td>
+                    <td className="small">{r.items}</td>
+                    <td className={`num ${r.owed_cents < 0 ? "err" : ""}`}>{r.owed_cents < 0 ? `owes ${formatMoney(-r.owed_cents)}` : formatMoney(r.owed_cents)}</td>
+                    <td>{r.owed_cents > 0 && <RiderPaidButton id={r.id} />}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </section>
 
       {closed.length > 0 && (

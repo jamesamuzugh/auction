@@ -31,6 +31,10 @@ import {
   MIN_HOURS_BETWEEN_ATTEMPTS,
   paymentDeadlineHours,
   PAYOUT_HOLD_HOURS,
+  EMAIL_LINK_HOURS,
+  failedAttemptPay,
+  insuredCourierAbove,
+  riderSharePercent,
 } from "@/lib/rules.ts";
 import { MAX_DISPUTE_PHOTOS } from "@/lib/escrow.ts";
 
@@ -54,12 +58,13 @@ const STATUS_HELP: Record<OrderStatus, string> = {
   awaiting_address: "You won. Add the address you want the item delivered to, so we can price delivery.",
   awaiting_payment: "Delivery is priced. The winner pays the winning bid plus delivery.",
   paid: "Bidwell has the money and is holding it. The seller gets the item ready and Bidwell assigns a delivery partner to collect it.",
-  shipped: "A delivery partner has the item and is bringing it to the winner.",
+  shipped: "A delivery partner is collecting the item from the seller (and photographing it), or has it and is bringing it to the winner.",
   delivered:
     "The partner confirmed delivery. The winner can accept the item or report a problem before the check period ends. If the partner used a signature instead of the code, Bidwell checks their proof first.",
   returning:
     "The item is going back to the seller: either delivery failed every allowed time, or Bidwell upheld the winner's report and a partner is collecting it.",
-  returned: "The item is back with the seller. The winner is refunded (in part after a failed delivery, in full after an upheld report).",
+  returned:
+    "The item is back with the seller. The winner is refunded: in part after a failed delivery, and after an upheld report in full unless Bidwell found them responsible for some of the return trip.",
   disputed: "The winner reported a problem. The money is frozen until Bidwell decides.",
   completed: "Done. The seller has been paid.",
   refunded: "The winner's money is being, or has been, sent back.",
@@ -76,6 +81,7 @@ const SECTIONS = [
   ["problems", "Reporting a problem"],
   ["failed", "Failed delivery"],
   ["fees", "Fees"],
+  ["riders", "Delivery partners"],
   ["selling", "Selling"],
   ["payouts", "Getting paid"],
   ["safety", "Staying safe"],
@@ -153,7 +159,7 @@ export default function HowItWorks() {
           <dd>As soon as the buyer accepts the item, or when the check period ends with no problem reported.</dd>
           <dt>Why can&apos;t I bid or sell yet?</dt>
           <dd>
-            You need to finish verification first: confirm your phone and have your ID checked on the{" "}
+            You need to finish verification first: confirm your email and phone, and have your ID checked on the{" "}
             <Link href="/account/verify">Verify page</Link>.
           </dd>
         </dl>
@@ -161,8 +167,12 @@ export default function HowItWorks() {
 
       <section id="verify" className="card pad">
         <h2>Getting verified</h2>
-        <p>Everyone who bids or sells is verified once. It keeps out fake bids and fake sellers. There are two steps:</p>
+        <p>Everyone who bids or sells is verified once. It keeps out fake bids and fake sellers. There are three steps:</p>
         <ol className="flow">
+          <li>
+            <strong>Confirm your email.</strong> We email you a link when you sign up (you can ask for another on the Verify page).
+            Open it and press <em>Confirm my email</em>. The link works for {hoursText(EMAIL_LINK_HOURS)}.
+          </li>
           <li>
             <strong>Confirm your phone.</strong> We text you a 6-digit code. It works for {codeMinutes} minutes. Each phone number can
             only be verified on one account.
@@ -264,7 +274,12 @@ export default function HowItWorks() {
           <li>
             All deliveries are made by Bidwell delivery partners. Once you&apos;ve paid, the seller gets the item ready and{" "}
             <strong>Bidwell</strong> (not the seller) picks the partner who collects it. A partner can never deliver an order they are
-            buying or selling.
+            buying or selling. Items that sold for more than {formatMoney(Math.round(insuredCourierAbove() * 100))} only go with a
+            registered, insured courier company.
+          </li>
+          <li>
+            The partner <strong>photographs the item when they collect it</strong> from the seller, and again when they hand it over.
+            If it arrives damaged, the two photos show whether it happened on the way.
           </li>
           <li>
             When the item is on its way, we text you a <strong>6-digit delivery code</strong>, and it&apos;s on your order page. Only
@@ -326,6 +341,10 @@ export default function HowItWorks() {
           ))}
         </ul>
         <p>
+          <strong>Auction sales are final.</strong> Changing your mind, or finding it cheaper elsewhere, isn&apos;t a reason to report,
+          so check the description and photos before you bid.
+        </p>
+        <p>
           Once you report, the money is frozen. The seller can reply with their own photos, and Bidwell reviews both sides and then
           either:
         </p>
@@ -334,9 +353,14 @@ export default function HowItWorks() {
             <strong>refunds you in full now</strong>, if the item never arrived,
           </li>
           <li>
-            <strong>collects the item and then refunds you in full</strong>, if it isn&apos;t as described, is damaged or is the wrong
-            item. A delivery partner picks it up from you and you&apos;re refunded once the seller has it back. You don&apos;t pay for
-            this return.
+            <strong>collects the item and then refunds you</strong>, if it isn&apos;t as described, is faulty or is the wrong item. A
+            delivery partner picks it up from you and you&apos;re refunded once the seller has it back. Whoever is at fault pays for the
+            return trip: usually the seller, who also gets a strike, and you&apos;re refunded in full. If Bidwell finds you were at
+            fault, the return trip comes out of your refund. When it&apos;s unclear, Bidwell can split it between you.
+          </li>
+          <li>
+            <strong>refunds you in full and pays the seller</strong>, if the item was fine in the partner&apos;s pickup photo but
+            damaged when it reached you. The delivery partner pays for the damage, up to the item&apos;s price.
           </li>
           <li>
             <strong>pays the seller</strong>, or
@@ -419,6 +443,30 @@ export default function HowItWorks() {
         </p>
       </section>
 
+      <section id="riders" className="card pad">
+        <h2>Delivery partners</h2>
+        <p>Bidwell delivery partners are riders and courier companies that Bidwell adds and assigns. They&apos;re paid per job:</p>
+        <ul className="flow">
+          <li>
+            <strong>{riderSharePercent()}% of the delivery fee</strong> for each delivery confirmed with the winner&apos;s code (or a
+            signature and photo that Bidwell has checked). Bidwell keeps the rest. The same share of the return fee for taking an item
+            back.
+          </li>
+          <li>
+            <strong>{formatMoney(Math.round(failedAttemptPay() * 100))}</strong> for each failed attempt Bidwell accepts.
+          </li>
+          <li>
+            Partners photograph every item at pickup and at handover. An item that was fine at pickup and damaged at handover is the
+            partner&apos;s cost, up to its sale price, taken from their pay.
+          </li>
+          <li>
+            Items that sold for more than {formatMoney(Math.round(insuredCourierAbove() * 100))} go only with a registered, insured
+            courier company.
+          </li>
+        </ul>
+        <p className="muted small">Partners see what they&apos;ve earned on their Deliveries page. Bidwell pays them what&apos;s owed.</p>
+      </section>
+
       <section id="selling" className="card pad">
         <h2>Selling an item</h2>
         <ol className="flow">
@@ -436,7 +484,7 @@ export default function HowItWorks() {
           <li>
             When the winner pays, you have <strong>{readyWithin}</strong> to pack the item and tap <em>ready for collection</em> on the
             order page. Bidwell then assigns a delivery partner and the order page shows who. Only hand it to that partner, and never
-            before the order shows <em>Paid</em>. If you miss the deadline the buyer is refunded and you get a strike.
+            before the order shows <em>Paid</em>. Let them photograph it before they leave. If you miss the deadline the buyer is refunded and you get a strike.
           </li>
         </ol>
       </section>
@@ -460,6 +508,10 @@ export default function HowItWorks() {
             If the buyer reports a problem, your payout waits until Bidwell decides. You can reply to the report on the order page.
           </li>
           <li>If you haven&apos;t added payout details yet, the money waits for you and is sent as soon as you add them.</li>
+          <li>
+            If Bidwell finds an item you sold wasn&apos;t as described, you pay for its trip back, and that comes out of your next
+            payouts.
+          </li>
         </ul>
       </section>
 

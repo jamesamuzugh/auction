@@ -24,6 +24,7 @@ import {
 import { notify, notifyPhone } from "./notify.ts";
 import { formatMoney } from "./money.ts";
 import type { PaymentProvider } from "./payments/types.ts";
+import { chargeDamage } from "./riders.ts";
 import { feeBase, feePercent, hoursText, MAX_DELIVERY_ATTEMPTS, MAX_STRIKES, paymentDeadlineHours, PAYOUT_HOLD_HOURS, releaseTimeFor } from "./rules.ts";
 
 
@@ -198,13 +199,24 @@ export function respondToDispute(db: DatabaseSync, disputeId: number, userId: nu
   });
 }
 
-export type Resolution = "refund" | "return" | "release" | "resume";
+export type Resolution = "refund" | "return" | "release" | "resume" | "transit_damage";
+
+/** Who pays the trip back to the seller after an upheld report: whoever is at fault. */
+export type ReturnPaidBy = "seller" | "buyer" | "split";
+export const RETURN_PAYERS: { value: ReturnPaidBy; label: string }[] = [
+  { value: "seller", label: "Seller (item not as described, faulty or wrong)" },
+  { value: "buyer", label: "Winner" },
+  { value: "split", label: "Split half and half (unclear)" },
+];
 
 /**
  * An admin settles a dispute:
  * - refund: the buyer gets their money back now (e.g. the item never arrived)
  * - return: a partner collects the item from the buyer and takes it to the seller; the buyer is
- *   refunded in full once the seller has it back (item not as described, damaged, wrong item)
+ *   refunded once the seller has it back. Whoever is at fault pays the return trip (returnPaidBy):
+ *   the seller (who also gets a strike) when the item wasn't as described, the winner, or half each.
+ * - transit_damage: the item was fine at pickup (photo) but damaged at handover. The winner is
+ *   refunded in full, the seller is paid as normal, and the rider is charged the sale price.
  * - release: the seller is paid now
  * - resume: the order carries on from where it was (e.g. a late parcel that is still coming)
  * The caller must check the user is an admin.
@@ -216,7 +228,8 @@ export function resolveDispute(
   outcome: Resolution,
   note: string,
   now = Date.now(),
-  courierId?: number
+  courierId?: number,
+  returnPaidBy: ReturnPaidBy = "seller"
 ) {
   const d = getDispute(db, disputeId);
   if (!d) throw new AuctionError("Report not found.");
@@ -224,7 +237,7 @@ export function resolveDispute(
   if (!note.trim()) throw new AuctionError("Add a note explaining the decision. Both sides will see it.");
   const o = requireOrder(db, d.order_id);
   tx(db, () => {
-    const status = outcome === "refund" || outcome === "return" ? "refunded" : outcome === "release" ? "released" : "resumed";
+    const status = outcome === "refund" || outcome === "return" || outcome === "transit_damage" ? "refunded" : outcome === "release" ? "released" : "resumed";
     db.prepare(`UPDATE disputes SET status = ?, admin_note = ?, resolved_by = ?, resolved_at = ? WHERE id = ?`).run(
       status,
       note.trim(),
@@ -236,15 +249,32 @@ export function resolveDispute(
       startRefund(db, o, now, `Bidwell resolved the report in the winner's favour: ${note.trim()}`);
     } else if (outcome === "return") {
       if (!o.delivered_at) throw new AuctionError("The item hasn't been delivered, so there's nothing to collect. Refund instead.");
+      if (!RETURN_PAYERS.some((p) => p.value === returnPaidBy)) throw new AuctionError("Choose who pays for the return trip.");
+      db.prepare(`UPDATE orders SET return_paid_by = ? WHERE id = ?`).run(returnPaidBy, o.id);
+      const cost = o.return_fee_cents;
+      const who =
+        returnPaidBy === "seller"
+          ? `The seller pays the ${formatMoney(cost)} return trip and the winner is refunded in full`
+          : returnPaidBy === "buyer"
+            ? `The winner pays the ${formatMoney(cost)} return trip, taken from their refund`
+            : `The ${formatMoney(cost)} return trip is split between winner and seller`;
       startReturn(
         db,
         o,
         "dispute",
         now,
-        `Bidwell resolved the report in the winner's favour: ${note.trim()} A delivery partner will collect the item from the winner and return it to the seller. The winner is refunded in full once the seller has it back.`,
+        `Bidwell resolved the report in the winner's favour: ${note.trim()} A delivery partner will collect the item from the winner and return it to the seller. ${who}, once the seller has it back.`,
         courierId
       );
-      notify(db, o.buyer_id, `Bidwell: your report on order #${o.id} was upheld. A rider will collect the item. You're refunded in full once the seller has it back.`, now);
+      if (returnPaidBy === "seller") addStrike(db, o.seller_id, `Bidwell found that order #${o.id} wasn't as described.`, now);
+      notify(db, o.buyer_id, `Bidwell: your report on order #${o.id} was upheld. A rider will collect the item. ${who}, once the seller has it back.`, now);
+    } else if (outcome === "transit_damage") {
+      if (!o.courier_id || !o.pickup_photo || !o.delivered_at)
+        throw new AuctionError("Only for items the rider photographed at pickup and then delivered. Choose another decision.");
+      startRefund(db, o, now, `Bidwell found the item was damaged on the way: ${note.trim()}`, o.total_cents);
+      createSellerPayout(db, o, now);
+      chargeDamage(db, o.courier_id, o.id, o.amount_cents, now);
+      notify(db, o.seller_id, `Bidwell: order #${o.id} was damaged by the delivery partner. You're paid as normal.`, now);
     } else if (outcome === "release") {
       release(db, o, now, `Bidwell resolved the report in the seller's favour: ${note.trim()}`);
     } else {
@@ -292,12 +322,48 @@ export function failedDeliverySplit(o: SplitInput & Pick<Order, "return_fee_cent
   return { total: o.total_cents, fee, delivery: o.delivery_fee_cents, returnFee: o.return_fee_cents, refund };
 }
 
-function release(db: DatabaseSync, o: Order, now: number, why: string) {
+/**
+ * Takes what the member owes Bidwell (e.g. their share of a return trip) out of a payout, oldest
+ * charge first. Returns the amount taken. Call inside a transaction.
+ */
+function takeCharges(db: DatabaseSync, userId: number, fromCents: number): number {
+  const rows = db.prepare(`SELECT id, left_cents FROM member_charges WHERE user_id = ? AND left_cents > 0 ORDER BY id`).all(userId) as {
+    id: number;
+    left_cents: number;
+  }[];
+  let taken = 0;
+  for (const r of rows) {
+    const take = Math.min(r.left_cents, fromCents - taken);
+    if (take <= 0) break;
+    db.prepare(`UPDATE member_charges SET left_cents = left_cents - ? WHERE id = ?`).run(take, r.id);
+    taken += take;
+  }
+  return taken;
+}
+
+/** What a member still owes Bidwell, taken from their next payouts. */
+export function chargesOwed(db: DatabaseSync, userId: number): number {
+  return (db.prepare(`SELECT COALESCE(SUM(left_cents), 0) AS n FROM member_charges WHERE user_id = ?`).get(userId) as { n: number }).n;
+}
+
+export function addCharge(db: DatabaseSync, userId: number, orderId: number, amountCents: number, reason: string, now: number) {
+  if (amountCents <= 0) return;
+  db.prepare(`INSERT INTO member_charges (user_id, order_id, amount_cents, left_cents, reason, created_at) VALUES (?, ?, ?, ?, ?, ?)`).run(
+    userId,
+    orderId,
+    amountCents,
+    amountCents,
+    reason,
+    now
+  );
+}
+
+/** Queues the seller's payout for the order, less anything they owe. Returns [paid out, taken for charges]. */
+function createSellerPayout(db: DatabaseSync, o: Order, now: number): [number, number] {
   const split = saleSplit(o);
+  const owed = takeCharges(db, o.seller_id, split.seller);
+  const net = split.seller - owed;
   const acct = getPayoutAccount(db, o.seller_id);
-  db.prepare(`UPDATE orders SET escrow_status = 'released' WHERE id = ?`).run(o.id);
-  cancelReleaseReminder(db, o, now);
-  notify(db, o.seller_id, `Bidwell: ${formatMoney(split.seller)} for order #${o.id} is released to you.`, now);
   db.prepare(
     `INSERT OR IGNORE INTO payouts (order_id, seller_id, gross_cents, fee_cents, delivery_fee_cents, amount_cents, currency, status, reference, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -307,18 +373,27 @@ function release(db: DatabaseSync, o: Order, now: number, why: string) {
     split.total,
     split.fee,
     split.delivery,
-    split.seller,
+    net,
     currencyOf(db, o),
     acct ? "pending" : "waiting_details",
     `payout-ord${o.id}-${crypto.randomBytes(4).toString("hex")}`,
     now,
     now
   );
+  notify(db, o.seller_id, `Bidwell: ${formatMoney(net)} for order #${o.id} is released to you${owed ? ` (${formatMoney(owed)} taken for what you owed Bidwell)` : ""}.`, now);
+  return [net, owed];
+}
+
+function release(db: DatabaseSync, o: Order, now: number, why: string) {
+  const split = saleSplit(o);
+  db.prepare(`UPDATE orders SET escrow_status = 'released' WHERE id = ?`).run(o.id);
+  cancelReleaseReminder(db, o, now);
+  const [net, owed] = createSellerPayout(db, o, now);
   setStatus(
     db,
     o.id,
     "completed",
-    `${why} ${formatMoney(split.seller)} released to the seller (${formatMoney(split.total)} paid, less ${formatMoney(split.fee)} Bidwell fee and ${formatMoney(split.delivery)} delivery).`,
+    `${why} ${formatMoney(net)} released to the seller (${formatMoney(split.total)} paid, less ${formatMoney(split.fee)} Bidwell fee and ${formatMoney(split.delivery)} delivery${owed ? `, and ${formatMoney(owed)} the seller owed Bidwell` : ""}).`,
     now
   );
 }
@@ -351,7 +426,21 @@ export function settleReturnedOrder(db: DatabaseSync, orderId: number, now = Dat
   const o = requireOrder(db, orderId);
   if (o.status !== "returned" || !["held", "frozen"].includes(o.escrow_status)) return;
   if (o.return_kind === "dispute") {
-    tx(db, () => startRefund(db, o, now, "The seller has the item back after the upheld report.", o.total_cents));
+    const r = disputeReturnSplit(o);
+    tx(db, () => {
+      if (r.sellerPays) addCharge(db, o.seller_id, o.id, r.sellerPays, `Return trip for order #${o.id}`, now);
+      startRefund(
+        db,
+        o,
+        now,
+        r.buyerPays
+          ? `The seller has the item back after the upheld report. ${formatMoney(r.buyerPays)} of the return trip comes out of the winner's refund.`
+          : "The seller has the item back after the upheld report.",
+        r.refund
+      );
+      if (r.sellerPays)
+        notify(db, o.seller_id, `Bidwell: ${formatMoney(r.sellerPays)} for the return of order #${o.id} will be taken from your next payout.`, now);
+    });
     return;
   }
   const s = failedDeliverySplit(o);
@@ -364,6 +453,14 @@ export function settleReturnedOrder(db: DatabaseSync, orderId: number, now = Dat
       s.refund
     )
   );
+}
+
+/** Who pays what for the trip back after an upheld report, and what the winner gets back. */
+export function disputeReturnSplit(o: Pick<Order, "total_cents" | "return_fee_cents" | "return_paid_by">) {
+  const cost = o.return_fee_cents;
+  const buyerPays = o.return_paid_by === "buyer" ? cost : o.return_paid_by === "split" ? Math.floor(cost / 2) : 0;
+  const sellerPays = o.return_paid_by === "seller" ? cost : o.return_paid_by === "split" ? cost - buyerPays : 0;
+  return { buyerPays, sellerPays, refund: Math.max(0, o.total_cents - buyerPays) };
 }
 
 function currencyOf(db: DatabaseSync, o: Order): string {
@@ -716,10 +813,11 @@ export function isAdminEmail(email: string): boolean {
  * must be in it too. Bidwell doesn't confirm email addresses, so a phone proven by text message
  * is what stops someone signing up with an admin's email before they do.
  */
-export function isAdminUser(u: { email: string; phone?: string | null; phone_verified_at?: number | null }): boolean {
-  if (!isAdminEmail(u.email)) return false;
+/** Admins must have confirmed their email address and (once ADMIN_PHONES is set) their phone. */
+export function isAdminUser(u: { email: string; email_verified_at?: number | null; phone?: string | null; phone_verified_at?: number | null }): boolean {
+  if (!isAdminEmail(u.email) || !u.email_verified_at) return false;
   const phones = envList("ADMIN_PHONES").map((p) => p.replace(/[^\d+]/g, "").replace(/^0/, "+233"));
-  if (phones.length === 0) return process.env.LIVE_MODE !== "1";
+  if (phones.length === 0) return process.env.LIVE_MODE !== "1" && !!u.phone_verified_at;
   return !!u.phone && !!u.phone_verified_at && phones.includes(u.phone);
 }
 
@@ -816,11 +914,11 @@ export function adminRefunds(db: DatabaseSync) {
 export function adminToAssign(db: DatabaseSync) {
   return db
     .prepare(
-      `SELECT o.id, o.ready_at, o.ship_by, a.title AS auction_title, a.pickup_city, a.pickup_region, o.ship_city, o.ship_region, se.name AS seller_name
+      `SELECT o.id, o.amount_cents, o.ready_at, o.ship_by, a.title AS auction_title, a.pickup_city, a.pickup_region, o.ship_city, o.ship_region, se.name AS seller_name
        FROM orders o JOIN auctions a ON a.id = o.auction_id JOIN users se ON se.id = o.seller_id
        WHERE o.status = 'paid' ORDER BY o.ready_at IS NULL, o.ready_at, o.id`
     )
-    .all() as { id: number; ready_at: number | null; ship_by: number | null; auction_title: string; pickup_city: string | null; pickup_region: string | null; ship_city: string | null; ship_region: string | null; seller_name: string }[];
+    .all() as { id: number; amount_cents: number; ready_at: number | null; ship_by: number | null; auction_title: string; pickup_city: string | null; pickup_region: string | null; ship_city: string | null; ship_region: string | null; seller_name: string }[];
 }
 
 /** Signature deliveries waiting for a check, and orders with every failed attempt recorded. */

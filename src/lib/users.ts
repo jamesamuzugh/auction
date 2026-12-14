@@ -10,6 +10,7 @@ export type User = {
   company?: string | null;
   phone?: string | null;
   phone_verified_at?: number | null;
+  email_verified_at?: number | null;
   strikes?: number;
   /** When this session passed the admin text-message check, if it has. */
   admin_ok_at?: number | null;
@@ -65,7 +66,7 @@ export function userForSession(db: DatabaseSync, token: string | undefined): Use
   if (!token) return null;
   const row = db
     .prepare(
-      `SELECT u.id, u.email, u.name, u.role, u.company, u.phone, u.phone_verified_at, u.strikes, s.admin_ok_at FROM sessions s JOIN users u ON u.id = s.user_id
+      `SELECT u.id, u.email, u.name, u.role, u.company, u.phone, u.phone_verified_at, u.email_verified_at, u.strikes, s.admin_ok_at FROM sessions s JOIN users u ON u.id = s.user_id
        WHERE s.token = ? AND s.expires_at > ?`
     )
     .get(token, Date.now()) as User | undefined;
